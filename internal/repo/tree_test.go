@@ -137,7 +137,7 @@ func TestLegacyFlatManifestCompatibility(t *testing.T) {
 		Version: manifestVersionFlat, CreatedAt: time.Now().UTC(),
 		Message: "legacy", Files: append([]File(nil), index.Files...),
 	}
-	legacy.ID = manifestID(legacy)
+	legacy.ID = r.manifestID(legacy)
 	raw, _ := json.MarshalIndent(legacy, "", "  ")
 	if err := atomicWrite(r.snapshotPath(legacy.ID), append(raw, '\n'), 0o444); err != nil {
 		t.Fatal(err)
@@ -276,7 +276,7 @@ func TestTreeRejectsMalformedObjects(t *testing.T) {
 	bad := Tree{Version: treeVersion, Entries: []TreeEntry{
 		{Name: "..", Type: "blob", ID: strings.Repeat("0", 64)},
 	}}
-	id := treeID(bad)
+	id := r.treeID(bad)
 	raw, _ := json.Marshal(bad)
 	if err := os.MkdirAll(filepath.Dir(r.treePath(id)), 0o755); err != nil {
 		t.Fatal(err)

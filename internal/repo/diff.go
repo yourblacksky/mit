@@ -108,7 +108,7 @@ func (r *Repository) workingFiles(ctx context.Context, tracked []File) ([]File, 
 		if !info.Mode().IsRegular() {
 			continue
 		}
-		sum, err := hashFile(path)
+		sum, err := r.hashFile(path)
 		if err != nil {
 			return nil, err
 		}

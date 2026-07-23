@@ -2,7 +2,6 @@ package repo
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -283,7 +282,7 @@ func (r *Repository) materializeFile(target string, file File) error {
 			os.Remove(target)
 		}
 	}()
-	hash := sha256.New()
+	hash := r.newHasher()
 	var written int64
 	for _, ref := range file.Chunks {
 		data, err := r.getObject(ref.ID)

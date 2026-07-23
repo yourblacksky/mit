@@ -144,7 +144,7 @@ func (r *Repository) StashPush(ctx context.Context, message string) (StashEntry,
 	for _, file := range files {
 		manifest.LogicalSize += file.Size
 	}
-	manifest.ID = manifestID(manifest)
+	manifest.ID = r.manifestID(manifest)
 	if err := r.writeManifest(manifest); err != nil {
 		return entry, false, err
 	}

@@ -2,7 +2,7 @@
 
 `mit` 是一个面向大二进制文件的增量版本管理工具。它保留 Git 熟悉的
 `add/commit/branch/tag/diff/reset/merge/push/pull/clone` 工作流，但文件内容使用
-内容定义分块（CDC）、SHA-256 全局去重和 Zstd 压缩。修改大文件中间的一小部分时，
+内容定义分块（CDC）、BLAKE3 全局去重和 Zstd 压缩。修改大文件中间的一小部分时，
 本地存储和 MIT 原生网络协议通常都只新增或传输受影响的块。
 
 MIT 同时提供两种远端入口：
@@ -17,7 +17,7 @@ MIT 同时提供两种远端入口：
 ## 当前能力
 
 - FastCDC 风格的 Gear Hash 内容定义分块（64 KiB / 256 KiB / 1 MiB）
-- SHA-256 内容寻址与跨文件、跨快照全局去重
+- BLAKE3 内容寻址与跨文件、跨快照全局去重（旧仓库继续沿用 SHA-256，见下文「哈希算法」）
 - Zstandard 块压缩
 - 对 GLB、FLAC、KTX2、WebP、ZIP、ZST 等已压缩格式自动跳过二次压缩
 - Merkle 树对象：commit 引用根 tree，tree 递归引用子 tree 和 blob，diff、merge
@@ -32,11 +32,11 @@ MIT 同时提供两种远端入口：
 - `.mitignore` 忽略规则，已跟踪文件不受忽略规则影响
 - pack 文件与二进制扇出索引，显著减少大仓库的 inode 和文件打开开销
 - 安全 GC，只删除未被任何快照和暂存区引用的对象，并重写紧凑 pack
-- MIT HTTP 块协议：批量查询 SHA-256，只传远端缺失的 CDC 块
+- MIT HTTP 块协议：批量查询对象哈希，只传远端缺失的 CDC 块
 - Git 风格 `remote/push/pull/clone`，支持断点续传和 fast-forward 保护
 - Git LFS Batch API 兼容层，LFS 文件在服务端继续使用 CDC + Zstd 存储
 - 完整恢复、原子元数据写入、路径穿越防护
-- 对所有被引用对象做解压、长度和 SHA-256 完整性校验
+- 对所有被引用对象做解压、长度和哈希完整性校验
 
 ## 安装
 
@@ -184,6 +184,18 @@ mit merge feature/assets
 MIT 不会尝试把 PSD、GLB、PNG、MP4 等二进制内容拼在一起；二进制冲突始终
 按整个文件处理。
 
+## 哈希算法
+
+`mit init` 创建的新仓库使用 BLAKE3 做全部内容寻址（CDC 块、tree、blob、快照 ID
+以及文件完整性校验）。`.mit/config.json` 中 `"hash": "blake3"` 记录该选择；缺少
+`hash` 字段的旧仓库继续完全使用 SHA-256，原有对象库、pack 和历史无需迁移即可
+读写。不要手工切换已有仓库的 `hash` 字段——两种算法混用会导致校验失败。
+`/mit/v1/info` 会公布服务端的 `hash`，push/pull 在算法不一致时拒绝传输；clone
+会自动采用服务端的算法。
+
+Git LFS 层的 `oid` 不受此影响：按 LFS 规范它始终是完整文件的 SHA-256，只有服务端
+内部的 CDC 块寻址跟随仓库的哈希算法。
+
 ## 忽略文件
 
 仓库根目录的 `.mitignore` 使用常见的 Git ignore 写法：
@@ -266,7 +278,7 @@ DAG 检查和传输 merge 历史。
 固定 48 字节二进制条目：
 
 ```text
-32 bytes object SHA-256
+32 bytes 对象哈希
  8 bytes pack offset
  8 bytes stored length
 ```
@@ -279,7 +291,7 @@ DAG 检查和传输 merge 历史。
 ## MIT HTTP 块传输协议
 
 `mit serve` 为当前仓库提供版本为 1 的 HTTP API。协议传输的是 MIT 原始对象记录，
-对象本身已经经过内容定义分块、SHA-256 寻址和按需 Zstd 压缩。
+对象本身已经经过内容定义分块、内容哈希寻址和按需 Zstd 压缩。
 
 完整 wire format、CAS 规则和恢复流程见
 [docs/protocol-v1.md](docs/protocol-v1.md)。
@@ -427,7 +439,7 @@ PNG 已压缩且整体落在一个 CDC 块中，因此这次修改替换了完�
 ├── HEAD              # 当前分支或 detached commit
 ├── config.json
 ├── index.json        # 暂存区
-├── objects/          # SHA-256 寻址的 loose 数据块
+├── objects/          # 内容哈希寻址的 loose 数据块
 ├── packs/            # pack 数据与二进制索引
 ├── snapshots/        # commit 清单（v2 只含元数据与根 tree 哈希）
 ├── trees/            # 目录 tree 对象（Merkle 树）
@@ -449,7 +461,7 @@ commit ──> 根 tree ──┬──> 子 tree ──> blob（文件元数据
                      └──> blob
 ```
 
-tree 和 blob 都由规范化 JSON 的 SHA-256 内容寻址，未变化的目录在新提交中
+tree 和 blob 都由规范化 JSON 的内容哈希寻址，未变化的目录在新提交中
 直接复用旧的子树哈希。因此：
 
 - `diff <a> <b>` 只下钻哈希不同的子树，成本与变化的目录成正比；

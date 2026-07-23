@@ -11,7 +11,10 @@ processes.
 
 - API prefix: `/mit/v1`
 - JSON uses UTF-8 and `application/json`.
-- Object IDs and snapshot IDs are lowercase hexadecimal SHA-256 strings.
+- Object IDs and snapshot IDs are lowercase hexadecimal hashes (64 hex
+  chars). New repositories use BLAKE3; legacy repositories keep SHA-256.
+  The server advertises its algorithm as `hash` in `/mit/v1/info`; clients
+  must not mix algorithms across a remote.
 - Object and snapshot uploads are idempotent.
 - Errors are JSON:
 
@@ -40,9 +43,14 @@ Response:
 {
   "version": 1,
   "default_branch": "main",
-  "head": "012345..."
+  "head": "012345...",
+  "hash": "blake3"
 }
 ```
+
+`hash` is the repository's content-addressing algorithm (`blake3` or
+`sha256`). Push and pull clients must reject a remote whose algorithm differs
+from the local repository; clones adopt the server's algorithm.
 
 Clients must reject unsupported protocol versions.
 
@@ -83,7 +91,7 @@ Responses:
 
 - `201 Created`: newly stored
 - `204 No Content`: already present
-- `422 Unprocessable Entity`: header, length, decompression, or SHA-256 failed
+- `422 Unprocessable Entity`: header, length, decompression, or hash failed
 
 The server must decode and hash the object before accepting it.
 
@@ -115,7 +123,7 @@ offset  size  field
 13      N     stored payload
 ```
 
-The URL ID is the SHA-256 of the uncompressed payload.
+The URL ID is the content hash (BLAKE3 or SHA-256) of the uncompressed payload.
 
 ## Snapshots
 
@@ -126,7 +134,8 @@ Content-Type: application/vnd.mit.snapshot+json
 ```
 
 A snapshot is the repository's canonical JSON manifest. Its `id` field and URL
-ID must equal SHA-256 of the canonical manifest with the `id` field cleared.
+ID must equal the content hash of the canonical manifest with the `id` field
+cleared.
 
 Two manifest versions exist:
 
@@ -153,10 +162,10 @@ GET /mit/v1/blobs/{id}
 Content-Type: application/vnd.mit.blob+json
 ```
 
-A **blob** records one file's mode, size, whole-file SHA-256, and ordered CDC
+A **blob** records one file's mode, size, whole-file content hash, and ordered CDC
 chunk list. A **tree** records the named entries of one directory
 (`{"name", "type": "blob"|"tree", "id"}`), sorted by name. The URL ID is
-SHA-256 of the canonical JSON encoding. The server validates checksums, entry
+the content hash of the canonical JSON encoding. The server validates checksums, entry
 names (no `/`, `\`, `.`, `..`), entry ordering, chunk references, and sizes;
 the full closure (all subtrees, blobs, and chunks present) is verified when a
 branch reference is updated.

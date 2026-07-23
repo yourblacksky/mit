@@ -2,7 +2,6 @@ package repo
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -243,7 +242,7 @@ func (r *Repository) ingestBytes(data []byte, rel string, mode uint32) (Blob, er
 		return Blob{}, err
 	}
 	blob := Blob{Version: blobVersion, Mode: mode, Size: int64(len(data))}
-	fileHash := sha256.New()
+	fileHash := r.newHasher()
 	compress := !alreadyCompressed[strings.ToLower(filepath.Ext(rel))]
 	for {
 		chunk, err := splitter.Next()

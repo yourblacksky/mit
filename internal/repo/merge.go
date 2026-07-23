@@ -184,7 +184,7 @@ func (r *Repository) Merge(ctx context.Context, revision, message string) (Merge
 	for _, file := range merged {
 		manifest.LogicalSize += file.Size
 	}
-	manifest.ID = manifestID(manifest)
+	manifest.ID = r.manifestID(manifest)
 	lock, err := r.lock("merge")
 	if err != nil {
 		return result, err

@@ -2,7 +2,6 @@ package repo
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -203,7 +202,7 @@ func (r *Repository) CommitIndex(message string) (CommitResult, error) {
 			if !ok {
 				continue
 			}
-			if blobID(blobFromFile(file)) == conflict.Blob {
+			if r.blobID(blobFromFile(file)) == conflict.Blob {
 				unresolved = append(unresolved, conflict.Path)
 			}
 		}
@@ -239,7 +238,7 @@ func (r *Repository) CommitIndex(message string) (CommitResult, error) {
 	if merging {
 		manifest.MergeParents = []string{pendingMerge.Theirs}
 	}
-	manifest.ID = manifestID(manifest)
+	manifest.ID = r.manifestID(manifest)
 	if err := r.writeManifest(manifest); err != nil {
 		return result, err
 	}
@@ -339,7 +338,7 @@ func (r *Repository) WorktreeStatus(ctx context.Context) (Status, error) {
 			result.Unstaged = append(result.Unstaged, Change{Code: "M", Path: rel})
 			return nil
 		}
-		sum, err := hashFile(path)
+		sum, err := r.hashFile(path)
 		if err != nil {
 			return err
 		}
@@ -433,13 +432,13 @@ func fileMap(files []File) map[string]File {
 	return result
 }
 
-func hashFile(path string) (string, error) {
+func (r *Repository) hashFile(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
-	hash := sha256.New()
+	hash := r.newHasher()
 	if _, err := io.Copy(hash, file); err != nil {
 		return "", err
 	}

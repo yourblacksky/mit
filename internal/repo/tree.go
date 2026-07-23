@@ -1,8 +1,6 @@
 package repo
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,15 +61,15 @@ func fileFromBlob(path string, blob Blob) File {
 	}
 }
 
-func contentHash(value any) string {
-	raw, _ := json.Marshal(value)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
+func (r *Repository) blobID(blob Blob) string {
+	raw, _ := json.Marshal(blob)
+	return r.sum(raw)
 }
 
-func blobID(blob Blob) string { return contentHash(blob) }
-func treeID(tree Tree) string { return contentHash(tree) }
-func emptyTreeID() string     { return treeID(Tree{Version: treeVersion}) }
+func (r *Repository) treeID(tree Tree) string {
+	raw, _ := json.Marshal(tree)
+	return r.sum(raw)
+}
 func (t Tree) entryMap() map[string]TreeEntry {
 	entries := make(map[string]TreeEntry, len(t.Entries))
 	for _, entry := range t.Entries {
@@ -90,7 +88,7 @@ func (r *Repository) treePath(id string) string {
 
 // writeBlob stores a blob object and returns its ID. Existing IDs are kept.
 func (r *Repository) writeBlob(blob Blob) (string, error) {
-	id := blobID(blob)
+	id := r.blobID(blob)
 	raw, err := json.MarshalIndent(blob, "", "  ")
 	if err != nil {
 		return "", err
@@ -104,7 +102,7 @@ func (r *Repository) writeBlob(blob Blob) (string, error) {
 // writeTree stores a tree object and returns its ID. Children must already be
 // stored (post-order construction).
 func (r *Repository) writeTree(tree Tree) (string, error) {
-	id := treeID(tree)
+	id := r.treeID(tree)
 	raw, err := json.MarshalIndent(tree, "", "  ")
 	if err != nil {
 		return "", err
@@ -143,7 +141,7 @@ func (r *Repository) loadBlob(id string) (Blob, error) {
 	if err := json.Unmarshal(raw, &blob); err != nil {
 		return blob, fmt.Errorf("decode blob %s: %w", id, err)
 	}
-	if blob.Version != blobVersion || blobID(blob) != id {
+	if blob.Version != blobVersion || r.blobID(blob) != id {
 		return blob, fmt.Errorf("blob %s checksum or format is invalid", id)
 	}
 	return blob, nil
@@ -162,7 +160,7 @@ func (r *Repository) loadTree(id string) (Tree, error) {
 	if err := json.Unmarshal(raw, &tree); err != nil {
 		return tree, fmt.Errorf("decode tree %s: %w", id, err)
 	}
-	if tree.Version != treeVersion || treeID(tree) != id {
+	if tree.Version != treeVersion || r.treeID(tree) != id {
 		return tree, fmt.Errorf("tree %s checksum or format is invalid", id)
 	}
 	if err := validateTreeEntries(tree.Entries); err != nil {
@@ -248,7 +246,7 @@ func (r *Repository) buildNode(node *treeBuilder, store bool) (string, error) {
 	fileEntries := make([]TreeEntry, 0, len(node.files))
 	for _, file := range node.files {
 		blob := blobFromFile(file)
-		id := blobID(blob)
+		id := r.blobID(blob)
 		if store {
 			if _, err := r.writeBlob(blob); err != nil {
 				return "", err
@@ -262,7 +260,7 @@ func (r *Repository) buildNode(node *treeBuilder, store bool) (string, error) {
 	if store {
 		return r.writeTree(tree)
 	}
-	return treeID(tree), nil
+	return r.treeID(tree), nil
 }
 
 // mergeSortedEntries merges two name-sorted entry slices, keeping the Git

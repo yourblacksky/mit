@@ -2,9 +2,7 @@ package repo
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -23,8 +21,7 @@ const (
 )
 
 func (r *Repository) putObject(data []byte, compress bool) (id string, created bool, stored int64, err error) {
-	sum := sha256.Sum256(data)
-	id = hex.EncodeToString(sum[:])
+	id = r.sum(data)
 	if entry, packed := r.packIndex[id]; packed {
 		return id, false, entry.Length, nil
 	}
@@ -77,12 +74,12 @@ func (r *Repository) getObject(id string) ([]byte, error) {
 		return nil, fmt.Errorf("read object %s: %w", id, err)
 	}
 	r.codecMu.Lock()
-	data, err := decodeObject(id, raw, r.decoder)
+	data, err := decodeObject(id, raw, r.decoder, r.hashAlgo)
 	r.codecMu.Unlock()
 	return data, err
 }
 
-func decodeObject(id string, raw []byte, decoder *zstd.Decoder) ([]byte, error) {
+func decodeObject(id string, raw []byte, decoder *zstd.Decoder, algo string) ([]byte, error) {
 	if len(raw) < headerLen || !bytes.Equal(raw[:4], objectMagic[:]) {
 		return nil, fmt.Errorf("object %s has an invalid header", id)
 	}
@@ -103,8 +100,7 @@ func decodeObject(id string, raw []byte, decoder *zstd.Decoder) ([]byte, error) 
 	if uint64(len(data)) != size {
 		return nil, fmt.Errorf("object %s size mismatch: want %d, got %d", id, size, len(data))
 	}
-	sum := sha256.Sum256(data)
-	if hex.EncodeToString(sum[:]) != id {
+	if sumWithAlgo(algo, data) != id {
 		return nil, fmt.Errorf("object %s checksum mismatch", id)
 	}
 	return data, nil

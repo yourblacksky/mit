@@ -137,7 +137,7 @@ func (r *Repository) Rebase(ctx context.Context, onto string) (RebaseResult, err
 		for _, file := range files {
 			replayed.LogicalSize += file.Size
 		}
-		replayed.ID = manifestID(replayed)
+		replayed.ID = r.manifestID(replayed)
 		if err := r.writeManifest(replayed); err != nil {
 			return result, err
 		}

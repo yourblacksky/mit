@@ -2,7 +2,6 @@ package repo
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,6 +33,7 @@ var alreadyCompressed = map[string]bool{
 type Repository struct {
 	Root      string
 	MetaDir   string
+	hashAlgo  string
 	encoder   *zstd.Encoder
 	decoder   *zstd.Decoder
 	codecMu   sync.Mutex
@@ -66,7 +66,7 @@ func Init(dir string) (*Repository, error) {
 			return nil, err
 		}
 	}
-	config := []byte("{\n  \"version\": 1,\n  \"chunker\": \"fastcdc-64k-256k-1m\",\n  \"compression\": \"zstd\"\n}\n")
+	config := []byte("{\n  \"version\": 1,\n  \"chunker\": \"fastcdc-64k-256k-1m\",\n  \"compression\": \"zstd\",\n  \"hash\": \"blake3\"\n}\n")
 	configPath := filepath.Join(meta, "config.json")
 	if _, err := os.Stat(configPath); errors.Is(err, fs.ErrNotExist) {
 		if err := atomicWrite(configPath, config, 0o644); err != nil {
@@ -112,11 +112,41 @@ func openAt(root string) (*Repository, error) {
 		encoder: encoder, decoder: decoder,
 		packIndex: make(map[string]packEntry), packFiles: make(map[string]*os.File),
 	}
+	if err := r.loadConfig(); err != nil {
+		r.Close()
+		return nil, err
+	}
 	if err := r.loadPackIndexes(); err != nil {
 		r.Close()
 		return nil, err
 	}
 	return r, nil
+}
+
+// loadConfig reads .mit/config.json. Repositories created before the hash
+// field existed keep SHA-256 addressing so their object stores stay valid.
+func (r *Repository) loadConfig() error {
+	r.hashAlgo = hashAlgoSHA256
+	raw, err := os.ReadFile(filepath.Join(r.MetaDir, "config.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var config repoConfig
+	if err := json.Unmarshal(raw, &config); err != nil {
+		return fmt.Errorf("decode config.json: %w", err)
+	}
+	switch config.Hash {
+	case "", hashAlgoSHA256:
+		r.hashAlgo = hashAlgoSHA256
+	case hashAlgoBLAKE3:
+		r.hashAlgo = hashAlgoBLAKE3
+	default:
+		return fmt.Errorf("unsupported hash algorithm %q in config.json", config.Hash)
+	}
+	return nil
 }
 
 func (r *Repository) Close() {
@@ -190,7 +220,7 @@ func (r *Repository) Commit(ctx context.Context, message string) (CommitResult, 
 		return result, err
 	}
 	manifest.Tree = rootTree
-	manifest.ID = manifestID(manifest)
+	manifest.ID = r.manifestID(manifest)
 	if err := r.writeManifest(manifest); err != nil {
 		return result, err
 	}
@@ -212,7 +242,7 @@ func (r *Repository) ingestFile(path, rel string, info fs.FileInfo) (File, int, 
 		return File{}, 0, 0, err
 	}
 	file := File{Path: rel, Mode: uint32(info.Mode().Perm()), Size: info.Size()}
-	fileHash := sha256.New()
+	fileHash := r.newHasher()
 	compress := !alreadyCompressed[strings.ToLower(filepath.Ext(rel))]
 	var newChunks int
 	var stored int64
@@ -333,7 +363,7 @@ func (r *Repository) Restore(ctx context.Context, revision, dest string, force b
 					os.Remove(tmpName)
 				}
 			}()
-			hash := sha256.New()
+			hash := r.newHasher()
 			writer := io.MultiWriter(tmp, hash)
 			var written int64
 			for _, ref := range file.Chunks {
@@ -417,7 +447,7 @@ func (r *Repository) Verify(ctx context.Context) (VerifyResult, error) {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		if manifestID(m) != m.ID {
+		if r.manifestID(m) != m.ID {
 			return result, fmt.Errorf("snapshot %s checksum mismatch", m.ID)
 		}
 		manifestByID[m.ID] = m
@@ -638,7 +668,7 @@ func (r *Repository) snapshotPath(id string) string {
 	return filepath.Join(r.MetaDir, "snapshots", id+".json")
 }
 
-func manifestID(m Manifest) string {
+func (r *Repository) manifestID(m Manifest) string {
 	copy := m
 	copy.ID = ""
 	if copy.Version >= manifestVersionTree {
@@ -647,8 +677,7 @@ func manifestID(m Manifest) string {
 		copy.Files = nil
 	}
 	raw, _ := json.Marshal(copy)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
+	return r.sum(raw)
 }
 
 func validHash(id string) bool {

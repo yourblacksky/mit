@@ -3,12 +3,13 @@ package repo
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/zeebo/blake3"
 )
 
 func TestCommitDedupRestoreVerify(t *testing.T) {
@@ -107,7 +108,8 @@ func TestEmptyFileHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sum := sha256.Sum256(nil)
+	// New repositories address content with BLAKE3.
+	sum := blake3.Sum256(nil)
 	if result.Manifest.Files[0].SHA256 != hex.EncodeToString(sum[:]) {
 		t.Fatal("wrong empty file hash")
 	}

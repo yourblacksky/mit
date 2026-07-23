@@ -24,6 +24,9 @@ type protocolInfo struct {
 	Version       int    `json:"version"`
 	DefaultBranch string `json:"default_branch"`
 	Head          string `json:"head,omitempty"`
+	// Hash is the content-addressing hash algorithm of the repository
+	// ("blake3" or "sha256"). Clients must not mix algorithms.
+	Hash string `json:"hash,omitempty"`
 }
 
 type objectBatchRequest struct {
@@ -83,7 +86,7 @@ func (r *Repository) handleProtocolInfo(w http.ResponseWriter, request *http.Req
 		branch = "main"
 	}
 	writeJSON(w, http.StatusOK, protocolInfo{
-		Version: ProtocolVersion, DefaultBranch: branch, Head: head.ID,
+		Version: ProtocolVersion, DefaultBranch: branch, Head: head.ID, Hash: r.hashAlgo,
 	})
 }
 
@@ -275,7 +278,7 @@ func (r *Repository) storeTreeRaw(id string, raw []byte) (bool, error) {
 	if err := json.Unmarshal(raw, &tree); err != nil {
 		return false, err
 	}
-	if tree.Version != treeVersion || treeID(tree) != id {
+	if tree.Version != treeVersion || r.treeID(tree) != id {
 		return false, errors.New("tree checksum or format is invalid")
 	}
 	if err := validateTreeEntries(tree.Entries); err != nil {
@@ -290,7 +293,7 @@ func (r *Repository) storeBlobRaw(id string, raw []byte) (bool, error) {
 	if err := json.Unmarshal(raw, &blob); err != nil {
 		return false, err
 	}
-	if blob.Version != blobVersion || blobID(blob) != id {
+	if blob.Version != blobVersion || r.blobID(blob) != id {
 		return false, errors.New("blob checksum or format is invalid")
 	}
 	if blob.Size < 0 || !validHash(blob.SHA256) {
@@ -377,7 +380,7 @@ func (r *Repository) storeRawObject(id string, raw []byte) (bool, error) {
 		return false, errors.New("invalid object id")
 	}
 	r.codecMu.Lock()
-	_, err := decodeObject(id, raw, r.decoder)
+	_, err := decodeObject(id, raw, r.decoder, r.hashAlgo)
 	r.codecMu.Unlock()
 	if err != nil {
 		return false, err
@@ -404,7 +407,7 @@ func (r *Repository) storeSnapshot(id string, raw []byte) (bool, error) {
 		return false, err
 	}
 	validVersion := manifest.Version == manifestVersionFlat || manifest.Version == manifestVersionTree
-	if !validVersion || manifest.ID != id || manifestID(manifest) != id {
+	if !validVersion || manifest.ID != id || r.manifestID(manifest) != id {
 		return false, errors.New("snapshot checksum or format is invalid")
 	}
 	if manifest.Version >= manifestVersionTree {

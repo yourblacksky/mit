@@ -39,6 +39,9 @@ type HTTPClient struct {
 	BaseURL string
 	Token   string
 	Client  *http.Client
+	// HashAlgo is the local repository's content hash. When set, Info and the
+	// transfer entry points reject servers using a different algorithm.
+	HashAlgo string
 }
 
 func (r *Repository) AddRemote(name, rawURL string) error {
@@ -155,6 +158,10 @@ func (r *Repository) Push(ctx context.Context, remoteName, branch string, force 
 	}
 	result.Branch, result.Commit = branch, localID
 	client := NewHTTPClient(remoteURL)
+	client.HashAlgo = r.hashAlgo
+	if _, err := client.Info(ctx); err != nil {
+		return result, err
+	}
 	remoteID, exists, err := client.GetRef(ctx, branch)
 	if err != nil {
 		return result, err
@@ -341,6 +348,10 @@ func (r *Repository) fetch(ctx context.Context, remoteName, branch string) (stri
 		return "", result, err
 	}
 	client := NewHTTPClient(remoteURL)
+	client.HashAlgo = r.hashAlgo
+	if _, err := client.Info(ctx); err != nil {
+		return "", result, err
+	}
 	if branch == "" {
 		head, err := r.Head()
 		if err == nil && head.Branch != "" {
@@ -616,6 +627,31 @@ func Clone(ctx context.Context, remoteURL, directory string) (*Repository, Trans
 		r.Close()
 		return nil, TransferResult{}, err
 	}
+	// A clone adopts the server's content hash so the transferred objects
+	// remain valid locally.
+	if info.Hash != "" && info.Hash != r.hashAlgo {
+		configRaw, readErr := os.ReadFile(filepath.Join(r.MetaDir, "config.json"))
+		if readErr != nil {
+			r.Close()
+			return nil, TransferResult{}, readErr
+		}
+		var config repoConfig
+		if err := json.Unmarshal(configRaw, &config); err != nil {
+			r.Close()
+			return nil, TransferResult{}, err
+		}
+		config.Hash = info.Hash
+		updated, _ := json.MarshalIndent(config, "", "  ")
+		if err := atomicReplace(filepath.Join(r.MetaDir, "config.json"), append(updated, '\n'), 0o644); err != nil {
+			r.Close()
+			return nil, TransferResult{}, err
+		}
+		r.Close()
+		r, err = Open(directory)
+		if err != nil {
+			return nil, TransferResult{}, err
+		}
+	}
 	if info.DefaultBranch != "main" {
 		if err := atomicReplace(filepath.Join(r.MetaDir, "HEAD"),
 			[]byte("ref: refs/heads/"+info.DefaultBranch+"\n"), 0o644); err != nil {
@@ -644,6 +680,10 @@ func (c *HTTPClient) Info(ctx context.Context) (protocolInfo, error) {
 	err := c.doJSON(ctx, http.MethodGet, "/mit/v1/info", nil, &info, http.StatusOK)
 	if err == nil && info.Version != ProtocolVersion {
 		err = fmt.Errorf("unsupported remote protocol version %d", info.Version)
+	}
+	if err == nil && c.HashAlgo != "" && info.Hash != "" && info.Hash != c.HashAlgo {
+		err = fmt.Errorf("remote uses %s content addressing but this repository uses %s; cannot mix hash algorithms",
+			info.Hash, c.HashAlgo)
 	}
 	return info, err
 }
