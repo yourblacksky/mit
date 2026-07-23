@@ -45,8 +45,12 @@ func (r *Repository) Reset(ctx context.Context, revision string, mode ResetMode)
 		if err != nil {
 			return Manifest{}, err
 		}
+		tree, err := r.manifestTreeID(target)
+		if err != nil {
+			return Manifest{}, err
+		}
 		index := indexFile{
-			Version: formatVersion, LogicalSize: target.LogicalSize, Files: files,
+			Version: formatVersion, LogicalSize: target.LogicalSize, Tree: tree, Files: files,
 		}
 		if err := r.saveIndex(index); err != nil {
 			return Manifest{}, err
