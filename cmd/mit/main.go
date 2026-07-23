@@ -18,6 +18,39 @@ import (
 
 var version = "dev"
 
+// command is a named subcommand of the mit CLI. run receives the arguments
+// after the command name.
+type command struct {
+	name string
+	run  func(ctx context.Context, args []string, stdout, stderr io.Writer) error
+}
+
+// commands lists the subcommands dispatched by run, in help order.
+var commands = []command{
+	{"init", runInit},
+	{"clone", runClone},
+	{"add", runAdd},
+	{"status", runStatus},
+	{"commit", runCommit},
+	{"log", runLog},
+	{"branch", runBranch},
+	{"tag", runTag},
+	{"diff", runDiff},
+	{"reset", runReset},
+	{"merge", runMerge},
+	{"rebase", runRebase},
+	{"stash", runStash},
+	{"checkout", runCheckout},
+	{"remote", runRemote},
+	{"push", runPush},
+	{"pull", runPull},
+	{"serve", runServe},
+	{"count-objects", runCountObjects},
+	{"fsck", runFsck},
+	{"gc", runGC},
+	{"repack", runRepack},
+}
+
 func main() {
 	if err := run(context.Background(), os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "mit: %v\n", err)
@@ -38,646 +71,689 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "version", "--version":
 		fmt.Fprintf(stdout, "mit version %s\n", version)
 		return nil
-	case "clone":
-		fs := flag.NewFlagSet("clone", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		if err := fs.Parse(args[1:]); err != nil {
+	}
+	for _, cmd := range commands {
+		if cmd.name == args[0] {
+			return cmd.run(ctx, args[1:], stdout, stderr)
+		}
+	}
+	return fmt.Errorf("unknown command %q; run 'mit help'", args[0])
+}
+
+func runClone(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("clone", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 || fs.NArg() > 2 {
+		return errors.New("usage: mit clone <url> [<directory>]")
+	}
+	directory := ""
+	if fs.NArg() == 2 {
+		directory = fs.Arg(1)
+	}
+	r, result, err := repo.Clone(ctx, fs.Arg(0), directory)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	fmt.Fprintf(stdout, "Cloned %s at %s (%d objects, %s)\n",
+		result.Branch, shortID(result.Commit), result.ObjectsTransferred,
+		repo.FormatBytes(result.ObjectBytes))
+	return nil
+}
+
+func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	dir := "."
+	if fs.NArg() > 1 {
+		return errors.New("usage: mit init [directory]")
+	}
+	if fs.NArg() == 1 {
+		dir = fs.Arg(0)
+	}
+	r, err := repo.Init(dir)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Initialized empty mit repository in %s\n", r.MetaDir)
+	return nil
+}
+
+func runAdd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("add", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	all := fs.Bool("A", false, "stage all changes")
+	allLong := fs.Bool("all", false, "stage all changes")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pathspecs := fs.Args()
+	if *all || *allLong {
+		pathspecs = []string{"-A"}
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	result, err := r.Add(ctx, pathspecs)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Staged %d files (%d new objects, %s stored)\n",
+		result.Files, result.NewChunks, repo.FormatBytes(result.NewStoredBytes))
+	return nil
+}
+
+func runCommit(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("commit", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	message := fs.String("m", "", "snapshot message")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: mit commit [-m message]")
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	result, err := r.CommitIndex(*message)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "[%s] %s\n %d files, %s logical\n",
+		shortID(result.Manifest.ID), result.Manifest.Message,
+		len(result.Manifest.Files), repo.FormatBytes(result.Manifest.LogicalSize))
+	return nil
+}
+
+func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: mit status")
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	status, err := r.WorktreeStatus(ctx)
+	if err != nil {
+		return err
+	}
+	printStatus(stdout, status)
+	return nil
+}
+
+func runLog(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("log", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 1 {
+		return errors.New("usage: mit log [<revision>]")
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	revision := "HEAD"
+	if fs.NArg() == 1 {
+		revision = fs.Arg(0)
+	}
+	manifests, err := r.History(revision)
+	if err != nil {
+		return err
+	}
+	for _, m := range manifests {
+		fmt.Fprintf(stdout, "commit %s\nDate:   %s\n\n    %s\n\n",
+			m.ID, m.CreatedAt.Local().Format("Mon Jan 2 15:04:05 2006 -0700"), m.Message)
+	}
+	return nil
+}
+
+func runBranch(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("branch", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	deleteBranch := fs.Bool("d", false, "delete a branch")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	if *deleteBranch {
+		if fs.NArg() != 1 {
+			return errors.New("usage: mit branch -d <branch>")
+		}
+		if err := r.DeleteBranch(fs.Arg(0)); err != nil {
 			return err
 		}
-		if fs.NArg() < 1 || fs.NArg() > 2 {
-			return errors.New("usage: mit clone <url> [<directory>]")
-		}
-		directory := ""
+		fmt.Fprintf(stdout, "Deleted branch %s\n", fs.Arg(0))
+		return nil
+	}
+	if fs.NArg() > 2 {
+		return errors.New("usage: mit branch [<branch> [<start-point>]]")
+	}
+	if fs.NArg() >= 1 {
+		start := ""
 		if fs.NArg() == 2 {
-			directory = fs.Arg(1)
+			start = fs.Arg(1)
 		}
-		r, result, err := repo.Clone(ctx, fs.Arg(0), directory)
-		if err != nil {
+		if _, err := r.CreateBranch(fs.Arg(0), start); err != nil {
 			return err
-		}
-		defer r.Close()
-		fmt.Fprintf(stdout, "Cloned %s at %s (%d objects, %s)\n",
-			result.Branch, shortID(result.Commit), result.ObjectsTransferred,
-			repo.FormatBytes(result.ObjectBytes))
-		return nil
-	case "init":
-		fs := flag.NewFlagSet("init", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		dir := "."
-		if fs.NArg() > 1 {
-			return errors.New("usage: mit init [directory]")
-		}
-		if fs.NArg() == 1 {
-			dir = fs.Arg(0)
-		}
-		r, err := repo.Init(dir)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(stdout, "Initialized empty mit repository in %s\n", r.MetaDir)
-		return nil
-	case "add":
-		fs := flag.NewFlagSet("add", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		all := fs.Bool("A", false, "stage all changes")
-		allLong := fs.Bool("all", false, "stage all changes")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		pathspecs := fs.Args()
-		if *all || *allLong {
-			pathspecs = []string{"-A"}
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		result, err := r.Add(ctx, pathspecs)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(stdout, "Staged %d files (%d new objects, %s stored)\n",
-			result.Files, result.NewChunks, repo.FormatBytes(result.NewStoredBytes))
-		return nil
-	case "commit":
-		fs := flag.NewFlagSet("commit", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		message := fs.String("m", "", "snapshot message")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if fs.NArg() != 0 {
-			return errors.New("usage: mit commit [-m message]")
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		result, err := r.CommitIndex(*message)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(stdout, "[%s] %s\n %d files, %s logical\n",
-			shortID(result.Manifest.ID), result.Manifest.Message,
-			len(result.Manifest.Files), repo.FormatBytes(result.Manifest.LogicalSize))
-		return nil
-	case "status":
-		fs := flag.NewFlagSet("status", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if fs.NArg() != 0 {
-			return errors.New("usage: mit status")
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		status, err := r.WorktreeStatus(ctx)
-		if err != nil {
-			return err
-		}
-		printStatus(stdout, status)
-		return nil
-	case "log":
-		fs := flag.NewFlagSet("log", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if fs.NArg() > 1 {
-			return errors.New("usage: mit log [<revision>]")
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		revision := "HEAD"
-		if fs.NArg() == 1 {
-			revision = fs.Arg(0)
-		}
-		manifests, err := r.History(revision)
-		if err != nil {
-			return err
-		}
-		for _, m := range manifests {
-			fmt.Fprintf(stdout, "commit %s\nDate:   %s\n\n    %s\n\n",
-				m.ID, m.CreatedAt.Local().Format("Mon Jan 2 15:04:05 2006 -0700"), m.Message)
 		}
 		return nil
-	case "branch":
-		fs := flag.NewFlagSet("branch", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		deleteBranch := fs.Bool("d", false, "delete a branch")
-		if err := fs.Parse(args[1:]); err != nil {
+	}
+	branches, current, err := r.Branches()
+	if err != nil {
+		return err
+	}
+	for _, branch := range branches {
+		marker := "  "
+		if branch == current {
+			marker = "* "
+		}
+		fmt.Fprintln(stdout, marker+branch)
+	}
+	return nil
+}
+
+func runTag(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("tag", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	deleteTag := fs.Bool("d", false, "delete a tag")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	if *deleteTag {
+		if fs.NArg() != 1 {
+			return errors.New("usage: mit tag -d <tag>")
+		}
+		if err := r.DeleteTag(fs.Arg(0)); err != nil {
 			return err
 		}
-		r, err := repo.Open(".")
-		if err != nil {
+		fmt.Fprintf(stdout, "Deleted tag '%s'\n", fs.Arg(0))
+		return nil
+	}
+	if fs.NArg() > 2 {
+		return errors.New("usage: mit tag [<tag> [<commit>]]")
+	}
+	if fs.NArg() >= 1 {
+		revision := ""
+		if fs.NArg() == 2 {
+			revision = fs.Arg(1)
+		}
+		if _, err := r.CreateTag(fs.Arg(0), revision); err != nil {
 			return err
-		}
-		if *deleteBranch {
-			if fs.NArg() != 1 {
-				return errors.New("usage: mit branch -d <branch>")
-			}
-			if err := r.DeleteBranch(fs.Arg(0)); err != nil {
-				return err
-			}
-			fmt.Fprintf(stdout, "Deleted branch %s\n", fs.Arg(0))
-			return nil
-		}
-		if fs.NArg() > 2 {
-			return errors.New("usage: mit branch [<branch> [<start-point>]]")
-		}
-		if fs.NArg() >= 1 {
-			start := ""
-			if fs.NArg() == 2 {
-				start = fs.Arg(1)
-			}
-			if _, err := r.CreateBranch(fs.Arg(0), start); err != nil {
-				return err
-			}
-			return nil
-		}
-		branches, current, err := r.Branches()
-		if err != nil {
-			return err
-		}
-		for _, branch := range branches {
-			marker := "  "
-			if branch == current {
-				marker = "* "
-			}
-			fmt.Fprintln(stdout, marker+branch)
 		}
 		return nil
-	case "tag":
-		fs := flag.NewFlagSet("tag", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		deleteTag := fs.Bool("d", false, "delete a tag")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		r, err := repo.Open(".")
+	}
+	tags, err := r.Tags()
+	if err != nil {
+		return err
+	}
+	for _, tag := range tags {
+		fmt.Fprintln(stdout, tag)
+	}
+	return nil
+}
+
+func runRemote(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("remote", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	verbose := fs.Bool("v", false, "show remote URLs")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	switch {
+	case fs.NArg() == 0:
+		remotes, err := r.Remotes()
 		if err != nil {
 			return err
 		}
-		if *deleteTag {
-			if fs.NArg() != 1 {
-				return errors.New("usage: mit tag -d <tag>")
+		for _, remote := range remotes {
+			if *verbose {
+				fmt.Fprintf(stdout, "%s\t%s (fetch)\n%s\t%s (push)\n",
+					remote.Name, remote.URL, remote.Name, remote.URL)
+			} else {
+				fmt.Fprintln(stdout, remote.Name)
 			}
-			if err := r.DeleteTag(fs.Arg(0)); err != nil {
-				return err
-			}
-			fmt.Fprintf(stdout, "Deleted tag '%s'\n", fs.Arg(0))
-			return nil
-		}
-		if fs.NArg() > 2 {
-			return errors.New("usage: mit tag [<tag> [<commit>]]")
-		}
-		if fs.NArg() >= 1 {
-			revision := ""
-			if fs.NArg() == 2 {
-				revision = fs.Arg(1)
-			}
-			if _, err := r.CreateTag(fs.Arg(0), revision); err != nil {
-				return err
-			}
-			return nil
-		}
-		tags, err := r.Tags()
-		if err != nil {
-			return err
-		}
-		for _, tag := range tags {
-			fmt.Fprintln(stdout, tag)
 		}
 		return nil
-	case "remote":
-		fs := flag.NewFlagSet("remote", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		verbose := fs.Bool("v", false, "show remote URLs")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		r, err := repo.Open(".")
+	case fs.Arg(0) == "add" && fs.NArg() == 3:
+		return r.AddRemote(fs.Arg(1), fs.Arg(2))
+	case (fs.Arg(0) == "remove" || fs.Arg(0) == "rm") && fs.NArg() == 2:
+		return r.RemoveRemote(fs.Arg(1))
+	case fs.Arg(0) == "get-url" && fs.NArg() == 2:
+		remoteURL, err := r.RemoteURL(fs.Arg(1))
 		if err != nil {
 			return err
 		}
+		fmt.Fprintln(stdout, remoteURL)
+		return nil
+	default:
+		return errors.New("usage: mit remote [-v] | add <name> <url> | remove <name> | get-url <name>")
+	}
+}
+
+func runPush(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("push", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	force := fs.Bool("force", false, "force a non-fast-forward update")
+	forceShort := fs.Bool("f", false, "force a non-fast-forward update")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 2 {
+		return errors.New("usage: mit push [--force] [<remote> [<branch>]]")
+	}
+	remote, branch := "origin", ""
+	if fs.NArg() >= 1 {
+		remote = fs.Arg(0)
+	}
+	if fs.NArg() == 2 {
+		branch = fs.Arg(1)
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	result, err := r.Push(ctx, remote, branch, *force || *forceShort)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "To %s\n   %s -> %s (%d objects, %s; %d snapshots)\n",
+		remote, shortID(result.Commit), result.Branch, result.ObjectsTransferred,
+		repo.FormatBytes(result.ObjectBytes), result.Snapshots)
+	return nil
+}
+
+func runPull(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("pull", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	rebase := fs.Bool("rebase", false, "rebase the current branch on top of the remote head")
+	ffOnly := fs.Bool("ff-only", false, "fail unless the pull is a fast-forward")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *rebase && *ffOnly {
+		return errors.New("cannot combine --rebase and --ff-only")
+	}
+	if fs.NArg() > 2 {
+		return errors.New("usage: mit pull [--rebase|--ff-only] [<remote> [<branch>]]")
+	}
+	remote, branch := "origin", ""
+	if fs.NArg() >= 1 {
+		remote = fs.Arg(0)
+	}
+	if fs.NArg() == 2 {
+		branch = fs.Arg(1)
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	strategy := repo.PullMerge
+	if *rebase {
+		strategy = repo.PullRebase
+	} else if *ffOnly {
+		strategy = repo.PullFFOnly
+	}
+	result, err := r.PullWithStrategy(ctx, remote, branch, strategy)
+	if err != nil {
+		var conflict *repo.MergeConflictError
+		if errors.As(err, &conflict) && conflict.Text {
+			for _, path := range conflict.Paths {
+				fmt.Fprintf(stderr, "CONFLICT (content): Merge conflict in %s\n", path)
+			}
+			fmt.Fprintln(stderr, "Automatic merge failed; fix conflicts, 'mit add' the resolved files, and then 'mit commit'.")
+		}
+		return err
+	}
+	fmt.Fprintf(stdout, "From %s\n   %s -> %s (%d objects, %s; %d snapshots)\n",
+		remote, shortID(result.Commit), result.Branch, result.ObjectsTransferred,
+		repo.FormatBytes(result.ObjectBytes), result.Snapshots)
+	return nil
+}
+
+func runRebase(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("rebase", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: mit rebase <onto>")
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	result, err := r.Rebase(ctx, fs.Arg(0))
+	if err != nil {
+		var conflict *repo.MergeConflictError
+		if errors.As(err, &conflict) {
+			fmt.Fprintf(stderr, "rebase conflict in %v; resolve manually (rebase state is not kept yet)\n", conflict.Paths)
+		}
+		return err
+	}
+	switch {
+	case result.UpToDate:
+		fmt.Fprintln(stdout, "Current branch is up to date.")
+	case result.FastForward:
+		fmt.Fprintf(stdout, "Fast-forwarded to %s\n", shortID(result.Manifest.ID))
+	default:
+		fmt.Fprintf(stdout, "Successfully rebased on %s (%d commits rewritten)\n",
+			shortID(result.Manifest.ID), result.Rewritten)
+	}
+	return nil
+}
+
+func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	listen := fs.String("listen", "127.0.0.1:8080", "listen address")
+	token := fs.String("token", os.Getenv("MIT_TOKEN"), "Bearer token")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: mit serve [--listen address] [--token token]")
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	server := &http.Server{
+		Addr:              *listen,
+		Handler:           r.HTTPHandler(repo.ServerOptions{Token: *token}),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+	serverCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-serverCtx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+	}()
+	fmt.Fprintf(stdout, "MIT server listening on %s\n", *listen)
+	err = server.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func runDiff(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cached := fs.Bool("cached", false, "compare staged changes")
+	staged := fs.Bool("staged", false, "synonym for --cached")
+	stat := fs.Bool("stat", false, "show a diffstat")
+	nameOnly := fs.Bool("name-only", false, "show only changed paths")
+	nameStatus := fs.Bool("name-status", false, "show changed paths and status")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	entries, err := r.Diff(ctx, fs.Args(), *cached || *staged)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
 		switch {
-		case fs.NArg() == 0:
-			remotes, err := r.Remotes()
-			if err != nil {
-				return err
-			}
-			for _, remote := range remotes {
-				if *verbose {
-					fmt.Fprintf(stdout, "%s\t%s (fetch)\n%s\t%s (push)\n",
-						remote.Name, remote.URL, remote.Name, remote.URL)
-				} else {
-					fmt.Fprintln(stdout, remote.Name)
-				}
-			}
-			return nil
-		case fs.Arg(0) == "add" && fs.NArg() == 3:
-			return r.AddRemote(fs.Arg(1), fs.Arg(2))
-		case (fs.Arg(0) == "remove" || fs.Arg(0) == "rm") && fs.NArg() == 2:
-			return r.RemoveRemote(fs.Arg(1))
-		case fs.Arg(0) == "get-url" && fs.NArg() == 2:
-			remoteURL, err := r.RemoteURL(fs.Arg(1))
-			if err != nil {
-				return err
-			}
-			fmt.Fprintln(stdout, remoteURL)
-			return nil
+		case *nameOnly:
+			fmt.Fprintln(stdout, entry.Path)
+		case *nameStatus:
+			fmt.Fprintf(stdout, "%s\t%s\n", entry.Code, entry.Path)
+		case *stat:
+			fmt.Fprintf(stdout, " %s | %s -> %s\n", entry.Path,
+				repo.FormatBytes(entry.OldSize), repo.FormatBytes(entry.NewSize))
 		default:
-			return errors.New("usage: mit remote [-v] | add <name> <url> | remove <name> | get-url <name>")
+			fmt.Fprintf(stdout, "diff --mit a/%s b/%s\nBinary files differ (%s -> %s)\n",
+				entry.Path, entry.Path, repo.FormatBytes(entry.OldSize), repo.FormatBytes(entry.NewSize))
 		}
-	case "push":
-		fs := flag.NewFlagSet("push", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		force := fs.Bool("force", false, "force a non-fast-forward update")
-		forceShort := fs.Bool("f", false, "force a non-fast-forward update")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
+	}
+	return nil
+}
+
+func runReset(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("reset", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	soft := fs.Bool("soft", false, "reset only HEAD")
+	mixed := fs.Bool("mixed", false, "reset HEAD and index")
+	hard := fs.Bool("hard", false, "reset HEAD, index, and working tree")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 1 {
+		return errors.New("usage: mit reset [--soft|--mixed|--hard] [<commit>]")
+	}
+	selected := 0
+	for _, enabled := range []bool{*soft, *mixed, *hard} {
+		if enabled {
+			selected++
 		}
-		if fs.NArg() > 2 {
-			return errors.New("usage: mit push [--force] [<remote> [<branch>]]")
+	}
+	if selected > 1 {
+		return errors.New("cannot combine reset modes")
+	}
+	mode := repo.ResetMixed
+	if *soft {
+		mode = repo.ResetSoft
+	} else if *hard {
+		mode = repo.ResetHard
+	}
+	revision := "HEAD"
+	if fs.NArg() == 1 {
+		revision = fs.Arg(0)
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	manifest, err := r.Reset(ctx, revision, mode)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "HEAD is now at %s %s\n", shortID(manifest.ID), manifest.Message)
+	return nil
+}
+
+func runMerge(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	var revision, message string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-m":
+			if i+1 >= len(args) {
+				return errors.New("option -m requires an argument")
+			}
+			i++
+			message = args[i]
+		default:
+			if strings.HasPrefix(args[i], "-") || revision != "" {
+				return errors.New("usage: mit merge [-m <message>] <commit>")
+			}
+			revision = args[i]
 		}
-		remote, branch := "origin", ""
-		if fs.NArg() >= 1 {
-			remote = fs.Arg(0)
-		}
-		if fs.NArg() == 2 {
-			branch = fs.Arg(1)
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		result, err := r.Push(ctx, remote, branch, *force || *forceShort)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(stdout, "To %s\n   %s -> %s (%d objects, %s; %d snapshots)\n",
-			remote, shortID(result.Commit), result.Branch, result.ObjectsTransferred,
-			repo.FormatBytes(result.ObjectBytes), result.Snapshots)
-		return nil
-	case "pull":
-		fs := flag.NewFlagSet("pull", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		rebase := fs.Bool("rebase", false, "rebase the current branch on top of the remote head")
-		ffOnly := fs.Bool("ff-only", false, "fail unless the pull is a fast-forward")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if *rebase && *ffOnly {
-			return errors.New("cannot combine --rebase and --ff-only")
-		}
-		if fs.NArg() > 2 {
-			return errors.New("usage: mit pull [--rebase|--ff-only] [<remote> [<branch>]]")
-		}
-		remote, branch := "origin", ""
-		if fs.NArg() >= 1 {
-			remote = fs.Arg(0)
-		}
-		if fs.NArg() == 2 {
-			branch = fs.Arg(1)
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		strategy := repo.PullMerge
-		if *rebase {
-			strategy = repo.PullRebase
-		} else if *ffOnly {
-			strategy = repo.PullFFOnly
-		}
-		result, err := r.PullWithStrategy(ctx, remote, branch, strategy)
-		if err != nil {
-			var conflict *repo.MergeConflictError
-			if errors.As(err, &conflict) && conflict.Text {
+	}
+	if revision == "" {
+		return errors.New("usage: mit merge [-m <message>] <commit>")
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	result, err := r.Merge(ctx, revision, message)
+	if err != nil {
+		var conflict *repo.MergeConflictError
+		if errors.As(err, &conflict) {
+			if conflict.Text {
 				for _, path := range conflict.Paths {
 					fmt.Fprintf(stderr, "CONFLICT (content): Merge conflict in %s\n", path)
 				}
 				fmt.Fprintln(stderr, "Automatic merge failed; fix conflicts, 'mit add' the resolved files, and then 'mit commit'.")
+			} else {
+				fmt.Fprintln(stderr, "CONFLICT (binary): both sides modified:")
+				for _, path := range conflict.Paths {
+					fmt.Fprintln(stderr, "  "+path)
+				}
 			}
-			return err
-		}
-		fmt.Fprintf(stdout, "From %s\n   %s -> %s (%d objects, %s; %d snapshots)\n",
-			remote, shortID(result.Commit), result.Branch, result.ObjectsTransferred,
-			repo.FormatBytes(result.ObjectBytes), result.Snapshots)
-		return nil
-	case "rebase":
-		fs := flag.NewFlagSet("rebase", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if fs.NArg() != 1 {
-			return errors.New("usage: mit rebase <onto>")
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		result, err := r.Rebase(ctx, fs.Arg(0))
-		if err != nil {
-			var conflict *repo.MergeConflictError
-			if errors.As(err, &conflict) {
-				fmt.Fprintf(stderr, "rebase conflict in %v; resolve manually (rebase state is not kept yet)\n", conflict.Paths)
-			}
-			return err
-		}
-		switch {
-		case result.UpToDate:
-			fmt.Fprintln(stdout, "Current branch is up to date.")
-		case result.FastForward:
-			fmt.Fprintf(stdout, "Fast-forwarded to %s\n", shortID(result.Manifest.ID))
-		default:
-			fmt.Fprintf(stdout, "Successfully rebased on %s (%d commits rewritten)\n",
-				shortID(result.Manifest.ID), result.Rewritten)
-		}
-		return nil
-	case "stash":
-		return runStash(ctx, args[1:], stdout, stderr)
-	case "serve":
-		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		listen := fs.String("listen", "127.0.0.1:8080", "listen address")
-		token := fs.String("token", os.Getenv("MIT_TOKEN"), "Bearer token")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if fs.NArg() != 0 {
-			return errors.New("usage: mit serve [--listen address] [--token token]")
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		defer r.Close()
-		server := &http.Server{
-			Addr:              *listen,
-			Handler:           r.HTTPHandler(repo.ServerOptions{Token: *token}),
-			ReadHeaderTimeout: 10 * time.Second,
-			IdleTimeout:       2 * time.Minute,
-		}
-		serverCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		go func() {
-			<-serverCtx.Done()
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			_ = server.Shutdown(shutdownCtx)
-		}()
-		fmt.Fprintf(stdout, "MIT server listening on %s\n", *listen)
-		err = server.ListenAndServe()
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
 		}
 		return err
-	case "diff":
-		fs := flag.NewFlagSet("diff", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		cached := fs.Bool("cached", false, "compare staged changes")
-		staged := fs.Bool("staged", false, "synonym for --cached")
-		stat := fs.Bool("stat", false, "show a diffstat")
-		nameOnly := fs.Bool("name-only", false, "show only changed paths")
-		nameStatus := fs.Bool("name-status", false, "show changed paths and status")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		entries, err := r.Diff(ctx, fs.Args(), *cached || *staged)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			switch {
-			case *nameOnly:
-				fmt.Fprintln(stdout, entry.Path)
-			case *nameStatus:
-				fmt.Fprintf(stdout, "%s\t%s\n", entry.Code, entry.Path)
-			case *stat:
-				fmt.Fprintf(stdout, " %s | %s -> %s\n", entry.Path,
-					repo.FormatBytes(entry.OldSize), repo.FormatBytes(entry.NewSize))
-			default:
-				fmt.Fprintf(stdout, "diff --mit a/%s b/%s\nBinary files differ (%s -> %s)\n",
-					entry.Path, entry.Path, repo.FormatBytes(entry.OldSize), repo.FormatBytes(entry.NewSize))
-			}
-		}
-		return nil
-	case "reset":
-		fs := flag.NewFlagSet("reset", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		soft := fs.Bool("soft", false, "reset only HEAD")
-		mixed := fs.Bool("mixed", false, "reset HEAD and index")
-		hard := fs.Bool("hard", false, "reset HEAD, index, and working tree")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if fs.NArg() > 1 {
-			return errors.New("usage: mit reset [--soft|--mixed|--hard] [<commit>]")
-		}
-		selected := 0
-		for _, enabled := range []bool{*soft, *mixed, *hard} {
-			if enabled {
-				selected++
-			}
-		}
-		if selected > 1 {
-			return errors.New("cannot combine reset modes")
-		}
-		mode := repo.ResetMixed
-		if *soft {
-			mode = repo.ResetSoft
-		} else if *hard {
-			mode = repo.ResetHard
-		}
-		revision := "HEAD"
-		if fs.NArg() == 1 {
-			revision = fs.Arg(0)
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		manifest, err := r.Reset(ctx, revision, mode)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(stdout, "HEAD is now at %s %s\n", shortID(manifest.ID), manifest.Message)
-		return nil
-	case "merge":
-		var revision, message string
-		mergeArgs := args[1:]
-		for i := 0; i < len(mergeArgs); i++ {
-			switch mergeArgs[i] {
-			case "-m":
-				if i+1 >= len(mergeArgs) {
-					return errors.New("option -m requires an argument")
-				}
-				i++
-				message = mergeArgs[i]
-			default:
-				if strings.HasPrefix(mergeArgs[i], "-") || revision != "" {
-					return errors.New("usage: mit merge [-m <message>] <commit>")
-				}
-				revision = mergeArgs[i]
-			}
-		}
-		if revision == "" {
-			return errors.New("usage: mit merge [-m <message>] <commit>")
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		result, err := r.Merge(ctx, revision, message)
-		if err != nil {
-			var conflict *repo.MergeConflictError
-			if errors.As(err, &conflict) {
-				if conflict.Text {
-					for _, path := range conflict.Paths {
-						fmt.Fprintf(stderr, "CONFLICT (content): Merge conflict in %s\n", path)
-					}
-					fmt.Fprintln(stderr, "Automatic merge failed; fix conflicts, 'mit add' the resolved files, and then 'mit commit'.")
-				} else {
-					fmt.Fprintln(stderr, "CONFLICT (binary): both sides modified:")
-					for _, path := range conflict.Paths {
-						fmt.Fprintln(stderr, "  "+path)
-					}
-				}
-			}
-			return err
-		}
-		switch {
-		case result.FastForward:
-			fmt.Fprintf(stdout, "Fast-forward to %s\n", shortID(result.Manifest.ID))
-		case result.AlreadyMerged:
-			fmt.Fprintln(stdout, "Already up to date.")
-		default:
-			fmt.Fprintf(stdout, "Merge made commit %s\n", shortID(result.Manifest.ID))
-		}
-		return nil
-	case "checkout":
-		fs := flag.NewFlagSet("checkout", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		force := fs.Bool("f", false, "force checkout and discard local changes")
-		forceLong := fs.Bool("force", false, "force checkout and discard local changes")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if fs.NArg() != 1 {
-			return errors.New("usage: mit checkout [-f] <commit>")
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		m, err := r.Checkout(ctx, fs.Arg(0), *force || *forceLong)
-		if err != nil {
-			return err
-		}
-		head, _ := r.Head()
-		if head.Branch != "" {
-			fmt.Fprintf(stdout, "Switched to branch '%s'\n", head.Branch)
-		} else {
-			fmt.Fprintf(stdout, "HEAD is now at %s %s\n", shortID(m.ID), m.Message)
-		}
-		return nil
-	case "count-objects":
-		fs := flag.NewFlagSet("count-objects", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		verbose := fs.Bool("v", false, "be verbose")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		s, err := r.Stats()
-		if err != nil {
-			return err
-		}
-		if *verbose {
-			fmt.Fprintf(stdout, "count: %d\nsize: %s\nsnapshots: %d\nlogical-size: %s\ndedup-ratio: %.2fx\n",
-				s.Objects, repo.FormatBytes(s.StoredBytes), s.Snapshots,
-				repo.FormatBytes(s.LogicalBytes), s.DedupRatio())
-		} else {
-			fmt.Fprintf(stdout, "%d objects, %s\n", s.Objects, repo.FormatBytes(s.StoredBytes))
-		}
-		return nil
-	case "fsck":
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		result, err := r.Verify(ctx)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(stdout, "Verified %d snapshots and %d objects\n", result.Snapshots, result.Objects)
-		return nil
-	case "gc":
-		fs := flag.NewFlagSet("gc", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		dryRun := fs.Bool("dry-run", false, "show what would be removed")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if fs.NArg() != 0 {
-			return errors.New("usage: mit gc [--dry-run]")
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		result, err := r.GC(ctx, *dryRun)
-		if err != nil {
-			return err
-		}
-		action := "Removed"
-		if result.DryRun {
-			action = "Would remove"
-		}
-		fmt.Fprintf(stdout, "%s %d unreachable objects (%s); %d objects reachable\n",
-			action, result.RemovedObjects, repo.FormatBytes(result.ReclaimedBytes), result.ReachableObjects)
-		return nil
-	case "repack":
-		fs := flag.NewFlagSet("repack", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if fs.NArg() != 0 {
-			return errors.New("usage: mit repack")
-		}
-		r, err := repo.Open(".")
-		if err != nil {
-			return err
-		}
-		result, err := r.Repack(ctx)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(stdout, "Packed %d objects into %s pack + %s index; removed %d loose objects\n",
-			result.Objects, repo.FormatBytes(result.PackBytes),
-			repo.FormatBytes(result.IndexBytes), result.LooseRemoved)
-		return nil
-	default:
-		return fmt.Errorf("unknown command %q; run 'mit help'", args[0])
 	}
+	switch {
+	case result.FastForward:
+		fmt.Fprintf(stdout, "Fast-forward to %s\n", shortID(result.Manifest.ID))
+	case result.AlreadyMerged:
+		fmt.Fprintln(stdout, "Already up to date.")
+	default:
+		fmt.Fprintf(stdout, "Merge made commit %s\n", shortID(result.Manifest.ID))
+	}
+	return nil
+}
+
+func runCheckout(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("checkout", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	force := fs.Bool("f", false, "force checkout and discard local changes")
+	forceLong := fs.Bool("force", false, "force checkout and discard local changes")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: mit checkout [-f] <commit>")
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	m, err := r.Checkout(ctx, fs.Arg(0), *force || *forceLong)
+	if err != nil {
+		return err
+	}
+	head, _ := r.Head()
+	if head.Branch != "" {
+		fmt.Fprintf(stdout, "Switched to branch '%s'\n", head.Branch)
+	} else {
+		fmt.Fprintf(stdout, "HEAD is now at %s %s\n", shortID(m.ID), m.Message)
+	}
+	return nil
+}
+
+func runCountObjects(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("count-objects", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	verbose := fs.Bool("v", false, "be verbose")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	s, err := r.Stats()
+	if err != nil {
+		return err
+	}
+	if *verbose {
+		fmt.Fprintf(stdout, "count: %d\nsize: %s\nsnapshots: %d\nlogical-size: %s\ndedup-ratio: %.2fx\n",
+			s.Objects, repo.FormatBytes(s.StoredBytes), s.Snapshots,
+			repo.FormatBytes(s.LogicalBytes), s.DedupRatio())
+	} else {
+		fmt.Fprintf(stdout, "%d objects, %s\n", s.Objects, repo.FormatBytes(s.StoredBytes))
+	}
+	return nil
+}
+
+func runFsck(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	result, err := r.Verify(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Verified %d snapshots and %d objects\n", result.Snapshots, result.Objects)
+	return nil
+}
+
+func runGC(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dryRun := fs.Bool("dry-run", false, "show what would be removed")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: mit gc [--dry-run]")
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	result, err := r.GC(ctx, *dryRun)
+	if err != nil {
+		return err
+	}
+	action := "Removed"
+	if result.DryRun {
+		action = "Would remove"
+	}
+	fmt.Fprintf(stdout, "%s %d unreachable objects (%s); %d objects reachable\n",
+		action, result.RemovedObjects, repo.FormatBytes(result.ReclaimedBytes), result.ReachableObjects)
+	return nil
+}
+
+func runRepack(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("repack", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: mit repack")
+	}
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	result, err := r.Repack(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Packed %d objects into %s pack + %s index; removed %d loose objects\n",
+		result.Objects, repo.FormatBytes(result.PackBytes),
+		repo.FormatBytes(result.IndexBytes), result.LooseRemoved)
+	return nil
 }
 
 func runStash(ctx context.Context, args []string, stdout, stderr io.Writer) error {
