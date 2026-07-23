@@ -4,6 +4,8 @@ import "time"
 
 const formatVersion = 1
 
+// Manifest is a commit snapshot: metadata plus the root tree (version 2)
+// or an inline file list (version 1).
 type Manifest struct {
 	Version      int       `json:"version"`
 	ID           string    `json:"id"`
@@ -20,6 +22,7 @@ type Manifest struct {
 	Files []File `json:"files,omitempty"`
 }
 
+// File is a stored file entry.
 type File struct {
 	Path   string     `json:"path"`
 	Mode   uint32     `json:"mode"`
@@ -28,17 +31,21 @@ type File struct {
 	Chunks []ChunkRef `json:"chunks,omitempty"`
 }
 
+// ChunkRef references a content-addressed chunk.
 type ChunkRef struct {
 	ID   string `json:"id"`
 	Size int    `json:"size"`
 }
 
+// CommitResult reports the created snapshot and how much new data was
+// stored.
 type CommitResult struct {
 	Manifest       Manifest
 	NewChunks      int
 	NewStoredBytes int64
 }
 
+// Statistics summarizes the object store.
 type Statistics struct {
 	Snapshots    int
 	Objects      int
@@ -46,6 +53,7 @@ type Statistics struct {
 	StoredBytes  int64
 }
 
+// DedupRatio returns logical bytes divided by stored bytes.
 func (s Statistics) DedupRatio() float64 {
 	if s.StoredBytes == 0 {
 		return 0
@@ -53,6 +61,7 @@ func (s Statistics) DedupRatio() float64 {
 	return float64(s.LogicalBytes) / float64(s.StoredBytes)
 }
 
+// VerifyResult summarizes a verification pass.
 type VerifyResult struct {
 	Snapshots int
 	Objects   int

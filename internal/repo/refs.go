@@ -10,12 +10,14 @@ import (
 	"strings"
 )
 
+// HeadState describes where HEAD points: a branch or a detached commit.
 type HeadState struct {
 	ID       string
 	Branch   string
 	Detached bool
 }
 
+// Head returns the current HEAD state.
 func (r *Repository) Head() (HeadState, error) {
 	raw, err := os.ReadFile(filepath.Join(r.MetaDir, "HEAD"))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -58,6 +60,7 @@ func (r *Repository) Head() (HeadState, error) {
 	return HeadState{ID: value, Detached: true}, nil
 }
 
+// Branches lists the branch names and the current branch.
 func (r *Repository) Branches() ([]string, string, error) {
 	head, err := r.Head()
 	if err != nil && !strings.Contains(err.Error(), "no snapshots") {
@@ -70,6 +73,8 @@ func (r *Repository) Branches() ([]string, string, error) {
 	return names, head.Branch, nil
 }
 
+// CreateBranch creates a branch at start (default HEAD) and returns the
+// commit it points to.
 func (r *Repository) CreateBranch(name, start string) (string, error) {
 	if err := validateRefName(name); err != nil {
 		return "", err
@@ -111,6 +116,7 @@ func (r *Repository) CreateBranch(name, start string) (string, error) {
 	return id, nil
 }
 
+// DeleteBranch removes a branch.
 func (r *Repository) DeleteBranch(name string) error {
 	if err := validateRefName(name); err != nil {
 		return err
@@ -135,10 +141,13 @@ func (r *Repository) DeleteBranch(name string) error {
 	return nil
 }
 
+// Tags lists the tag names.
 func (r *Repository) Tags() ([]string, error) {
 	return r.listRefs("tags")
 }
 
+// CreateTag creates a tag at revision (default HEAD) and returns the commit
+// it points to.
 func (r *Repository) CreateTag(name, revision string) (string, error) {
 	if err := validateRefName(name); err != nil {
 		return "", err
@@ -170,6 +179,7 @@ func (r *Repository) CreateTag(name, revision string) (string, error) {
 	return manifest.ID, nil
 }
 
+// DeleteTag removes a tag.
 func (r *Repository) DeleteTag(name string) error {
 	if err := validateRefName(name); err != nil {
 		return err

@@ -9,6 +9,7 @@ import (
 	"strings"
 )
 
+// GCResult summarizes a garbage-collection run.
 type GCResult struct {
 	ReachableObjects int
 	RemovedObjects   int

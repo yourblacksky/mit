@@ -12,6 +12,7 @@ import (
 	"strings"
 )
 
+// List returns all snapshots, newest first.
 func (r *Repository) List() ([]Manifest, error) {
 	entries, err := os.ReadDir(filepath.Join(r.MetaDir, "snapshots"))
 	if err != nil {

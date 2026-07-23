@@ -81,6 +81,8 @@ func atomicReplace(path string, data []byte, mode fs.FileMode) error {
 	}
 	return os.Rename(name, path)
 }
+
+// FormatBytes renders a byte count with a binary unit suffix (KiB, MiB, ...).
 func FormatBytes(n int64) string {
 	if n < 1024 {
 		return strconv.FormatInt(n, 10) + " B"

@@ -13,8 +13,12 @@ import (
 	"strings"
 )
 
+// ProtocolVersion is the version of the MIT transfer protocol served and
+// expected by this implementation.
 const ProtocolVersion = 1
 
+// ServerOptions configures the repository HTTP handler. Token, when
+// non-empty, is required as a Bearer credential on mutating endpoints.
 type ServerOptions struct {
 	Token string
 }

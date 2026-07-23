@@ -8,6 +8,7 @@ import (
 	"sort"
 )
 
+// Verify checks the integrity of all snapshots and objects.
 func (r *Repository) Verify(ctx context.Context) (VerifyResult, error) {
 	var result VerifyResult
 	manifests, err := r.List()

@@ -12,6 +12,7 @@ import (
 	"strings"
 )
 
+// Restore checks out the tree of revision into dest.
 func (r *Repository) Restore(ctx context.Context, revision, dest string, force bool) (Manifest, error) {
 	m, err := r.resolveManifest(revision)
 	if err != nil {

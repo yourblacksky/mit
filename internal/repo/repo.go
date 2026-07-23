@@ -25,6 +25,8 @@ var alreadyCompressed = map[string]bool{
 	".webm": true, ".webp": true, ".xz": true, ".zip": true, ".zst": true,
 }
 
+// Repository is a mit repository: a content-addressed object store under
+// .mit with snapshots, refs, and an index.
 type Repository struct {
 	Root        string
 	MetaDir     string
@@ -42,6 +44,7 @@ type Repository struct {
 	packFiles   map[string]*os.File
 }
 
+// Init creates a new repository in dir and returns it open.
 func Init(dir string) (*Repository, error) {
 	root, err := filepath.Abs(dir)
 	if err != nil {
@@ -82,6 +85,8 @@ func Init(dir string) (*Repository, error) {
 	return openAt(root)
 }
 
+// Open finds the repository containing start (walking up parent
+// directories) and opens it.
 func Open(start string) (*Repository, error) {
 	current, err := filepath.Abs(start)
 	if err != nil {
@@ -149,6 +154,7 @@ func (r *Repository) loadConfig() error {
 	return nil
 }
 
+// Close releases resources held by the repository.
 func (r *Repository) Close() {
 	if r.encoder != nil {
 		r.encoder.Close()
@@ -161,6 +167,7 @@ func (r *Repository) Close() {
 	}
 }
 
+// Commit stages the working tree and creates a snapshot.
 func (r *Repository) Commit(ctx context.Context, message string) (CommitResult, error) {
 	var result CommitResult
 	lock, err := r.lock("commit")
@@ -231,6 +238,7 @@ func (r *Repository) Commit(ctx context.Context, message string) (CommitResult, 
 	return result, nil
 }
 
+// Stats returns object-store statistics.
 func (r *Repository) Stats() (Statistics, error) {
 	var stats Statistics
 	manifests, err := r.List()

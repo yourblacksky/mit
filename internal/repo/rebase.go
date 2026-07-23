@@ -7,6 +7,7 @@ import (
 	"time"
 )
 
+// RebaseResult reports the outcome of a rebase.
 type RebaseResult struct {
 	Manifest    Manifest // new head after the rebase
 	Rewritten   int      // number of replayed commits

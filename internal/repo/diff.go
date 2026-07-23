@@ -8,6 +8,8 @@ import (
 	"sort"
 )
 
+// DiffEntry describes one path that differs between the compared trees,
+// with the sizes of the old and new versions.
 type DiffEntry struct {
 	Code    string
 	Path    string

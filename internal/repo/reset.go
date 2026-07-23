@@ -5,6 +5,8 @@ import (
 	"errors"
 )
 
+// ResetMode selects which of HEAD, the index, and the working tree Reset
+// updates.
 type ResetMode string
 
 const (
@@ -13,6 +15,8 @@ const (
 	ResetHard  ResetMode = "hard"
 )
 
+// Reset moves HEAD to revision and updates the index and, in hard mode,
+// the working tree according to mode.
 func (r *Repository) Reset(ctx context.Context, revision string, mode ResetMode) (Manifest, error) {
 	if revision == "" {
 		revision = "HEAD"

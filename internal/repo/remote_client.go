@@ -15,6 +15,7 @@ import (
 	"sync"
 )
 
+// HTTPClient speaks the MIT transfer protocol to a remote server.
 type HTTPClient struct {
 	BaseURL string
 	Token   string
@@ -24,6 +25,8 @@ type HTTPClient struct {
 	HashAlgo string
 }
 
+// NewHTTPClient creates a client for baseURL, taking the Bearer token from
+// the MIT_TOKEN environment variable when set.
 func NewHTTPClient(baseURL string) *HTTPClient {
 	return &HTTPClient{
 		BaseURL: strings.TrimRight(baseURL, "/"),
@@ -31,6 +34,8 @@ func NewHTTPClient(baseURL string) *HTTPClient {
 		Client:  http.DefaultClient,
 	}
 }
+
+// Info fetches the server protocol metadata.
 func (c *HTTPClient) Info(ctx context.Context) (protocolInfo, error) {
 	var info protocolInfo
 	err := c.doJSON(ctx, http.MethodGet, "/mit/v1/info", nil, &info, http.StatusOK)
@@ -43,6 +48,8 @@ func (c *HTTPClient) Info(ctx context.Context) (protocolInfo, error) {
 	}
 	return info, err
 }
+
+// GetRef resolves a branch on the server.
 func (c *HTTPClient) GetRef(ctx context.Context, branch string) (string, bool, error) {
 	var response refResponse
 	status, err := c.do(ctx, http.MethodGet, "/mit/v1/refs/heads/"+url.PathEscape(branch), nil, &response)
@@ -54,10 +61,15 @@ func (c *HTTPClient) GetRef(ctx context.Context, branch string) (string, bool, e
 	}
 	return response.ID, true, nil
 }
+
+// UpdateRef moves a branch ref on the server, optionally forcing a
+// non-fast-forward update.
 func (c *HTTPClient) UpdateRef(ctx context.Context, branch, oldID, newID string, force bool) error {
 	return c.doJSON(ctx, http.MethodPut, "/mit/v1/refs/heads/"+url.PathEscape(branch),
 		refUpdateRequest{Old: oldID, New: newID, Force: force}, &refResponse{}, http.StatusOK)
 }
+
+// MissingObjects reports which of the given object ids the server lacks.
 func (c *HTTPClient) MissingObjects(ctx context.Context, ids []string) ([]string, error) {
 	var missing []string
 	const batchSize = 50000
@@ -75,6 +87,8 @@ func (c *HTTPClient) MissingObjects(ctx context.Context, ids []string) ([]string
 	}
 	return missing, nil
 }
+
+// PutObject uploads a chunk object.
 func (c *HTTPClient) PutObject(ctx context.Context, id string, raw []byte) error {
 	request, err := c.request(ctx, http.MethodPut, "/mit/v1/objects/"+id, bytes.NewReader(raw))
 	if err != nil {
@@ -91,9 +105,13 @@ func (c *HTTPClient) PutObject(ctx context.Context, id string, raw []byte) error
 	}
 	return nil
 }
+
+// GetObject downloads a chunk object.
 func (c *HTTPClient) GetObject(ctx context.Context, id string) ([]byte, error) {
 	return c.getBytes(ctx, "/mit/v1/objects/"+id, 4<<20)
 }
+
+// PutSnapshot uploads a snapshot manifest.
 func (c *HTTPClient) PutSnapshot(ctx context.Context, id string, raw []byte) error {
 	request, err := c.request(ctx, http.MethodPut, "/mit/v1/snapshots/"+id, bytes.NewReader(raw))
 	if err != nil {
@@ -110,18 +128,28 @@ func (c *HTTPClient) PutSnapshot(ctx context.Context, id string, raw []byte) err
 	}
 	return nil
 }
+
+// GetSnapshot downloads a snapshot manifest.
 func (c *HTTPClient) GetSnapshot(ctx context.Context, id string) ([]byte, error) {
 	return c.getBytes(ctx, "/mit/v1/snapshots/"+id, 64<<20)
 }
+
+// PutTree uploads a tree object.
 func (c *HTTPClient) PutTree(ctx context.Context, id string, raw []byte) error {
 	return c.putMeta(ctx, "/mit/v1/trees/"+id, "application/vnd.mit.tree+json", raw)
 }
+
+// GetTree downloads a tree object.
 func (c *HTTPClient) GetTree(ctx context.Context, id string) ([]byte, error) {
 	return c.getBytes(ctx, "/mit/v1/trees/"+id, 64<<20)
 }
+
+// PutBlob uploads a blob object.
 func (c *HTTPClient) PutBlob(ctx context.Context, id string, raw []byte) error {
 	return c.putMeta(ctx, "/mit/v1/blobs/"+id, "application/vnd.mit.blob+json", raw)
 }
+
+// GetBlob downloads a blob object.
 func (c *HTTPClient) GetBlob(ctx context.Context, id string) ([]byte, error) {
 	return c.getBytes(ctx, "/mit/v1/blobs/"+id, 64<<20)
 }

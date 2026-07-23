@@ -16,17 +16,20 @@ import (
 	"time"
 )
 
+// AddResult summarizes a staging operation.
 type AddResult struct {
 	Files          int
 	NewChunks      int
 	NewStoredBytes int64
 }
 
+// Change is a single path with its status code (A, M, or D).
 type Change struct {
 	Code string
 	Path string
 }
 
+// Status is the worktree and index state relative to HEAD.
 type Status struct {
 	Head      string
 	Branch    string
@@ -195,6 +198,7 @@ func changedFiles(oldFiles, newFiles map[string]File) map[string]*File {
 	return changed
 }
 
+// CommitIndex creates a snapshot from the staged index.
 func (r *Repository) CommitIndex(message string) (CommitResult, error) {
 	var result CommitResult
 	lock, err := r.lock("commit")
@@ -291,6 +295,8 @@ func (r *Repository) CommitIndex(message string) (CommitResult, error) {
 	return result, nil
 }
 
+// WorktreeStatus computes the staged, unstaged, and untracked changes of
+// the working tree relative to HEAD and the index.
 func (r *Repository) WorktreeStatus(ctx context.Context) (Status, error) {
 	var result Status
 	ignored, err := loadIgnore(r.Root)

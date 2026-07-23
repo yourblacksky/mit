@@ -7,12 +7,15 @@ import (
 	"time"
 )
 
+// MergeResult reports the outcome of a merge.
 type MergeResult struct {
 	Manifest      Manifest
 	FastForward   bool
 	AlreadyMerged bool
 }
 
+// MergeConflictError is returned when a merge cannot be completed
+// automatically.
 type MergeConflictError struct {
 	Paths []string
 	// Text is true when the conflicts are line-level text conflicts: merged
@@ -22,6 +25,7 @@ type MergeConflictError struct {
 	Text bool
 }
 
+// Error implements the error interface.
 func (e *MergeConflictError) Error() string {
 	return fmt.Sprintf("merge conflict in %d path(s): %v", len(e.Paths), e.Paths)
 }

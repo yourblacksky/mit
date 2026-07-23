@@ -14,6 +14,7 @@ import (
 	"sync"
 )
 
+// Remote is a named HTTP remote.
 type Remote struct {
 	Name string `json:"name"`
 	URL  string `json:"url"`
@@ -23,6 +24,7 @@ type remoteConfig struct {
 	Remotes map[string]string `json:"remotes"`
 }
 
+// TransferResult summarizes a push, pull, or clone transfer.
 type TransferResult struct {
 	Branch             string
 	Commit             string
@@ -32,6 +34,7 @@ type TransferResult struct {
 	MetaObjects        int
 }
 
+// AddRemote registers a named HTTP remote.
 func (r *Repository) AddRemote(name, rawURL string) error {
 	if err := validateRefName(name); err != nil || strings.Contains(name, "/") {
 		return fmt.Errorf("invalid remote name %q", name)
@@ -56,6 +59,7 @@ func (r *Repository) AddRemote(name, rawURL string) error {
 	return r.saveRemotes(config)
 }
 
+// RemoveRemote deletes a named remote.
 func (r *Repository) RemoveRemote(name string) error {
 	lock, err := r.lock("remote remove")
 	if err != nil {
@@ -73,6 +77,7 @@ func (r *Repository) RemoveRemote(name string) error {
 	return r.saveRemotes(config)
 }
 
+// Remotes lists the configured remotes.
 func (r *Repository) Remotes() ([]Remote, error) {
 	config, err := r.loadRemotes()
 	if err != nil {
@@ -86,6 +91,7 @@ func (r *Repository) Remotes() ([]Remote, error) {
 	return result, nil
 }
 
+// RemoteURL returns the URL of a named remote.
 func (r *Repository) RemoteURL(name string) (string, error) {
 	config, err := r.loadRemotes()
 	if err != nil {
@@ -124,6 +130,9 @@ func (r *Repository) saveRemotes(config remoteConfig) error {
 	return atomicReplace(filepath.Join(r.MetaDir, "remotes.json"), append(raw, '\n'), 0o644)
 }
 
+// Push uploads the objects and snapshots the remote is missing and updates
+// the remote branch ref, rejecting non-fast-forward updates unless force is
+// set.
 func (r *Repository) Push(ctx context.Context, remoteName, branch string, force bool) (TransferResult, error) {
 	var result TransferResult
 	remoteURL, err := r.RemoteURL(remoteName)
@@ -589,6 +598,8 @@ func (r *Repository) manifestsForPush(localID, stopID string) ([]Manifest, error
 	return ordered, nil
 }
 
+// Clone copies a remote repository into directory and checks out its
+// default branch.
 func Clone(ctx context.Context, remoteURL, directory string) (*Repository, TransferResult, error) {
 	client := NewHTTPClient(remoteURL)
 	info, err := client.Info(ctx)

@@ -35,6 +35,7 @@ type packEntry struct {
 	Length int64
 }
 
+// RepackResult summarizes a repack run.
 type RepackResult struct {
 	Objects       int
 	LooseRemoved  int
@@ -156,6 +157,8 @@ func (r *Repository) rawObject(id string) ([]byte, error) {
 	return r.readPackedObject(id)
 }
 
+// Repack packs all loose objects into a single pack file with an index and
+// removes the loose copies.
 func (r *Repository) Repack(ctx context.Context) (RepackResult, error) {
 	lock, err := r.lock("repack")
 	if err != nil {
