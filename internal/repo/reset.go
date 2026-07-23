@@ -18,7 +18,15 @@ func (r *Repository) Reset(ctx context.Context, revision string, mode ResetMode)
 		revision = "HEAD"
 	}
 	if mode == ResetHard {
-		return r.checkout(ctx, revision, true, true)
+		manifest, err := r.checkout(ctx, revision, true, headMove)
+		if err != nil {
+			return manifest, err
+		}
+		// Like git reset, concluding a reset abandons any pending merge.
+		if err := r.clearMergeState(); err != nil {
+			return manifest, err
+		}
+		return manifest, nil
 	}
 	if mode != ResetSoft && mode != ResetMixed {
 		return Manifest{}, errors.New("reset mode must be soft, mixed, or hard")

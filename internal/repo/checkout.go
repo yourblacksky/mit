@@ -32,15 +32,24 @@ type checkoutJournal struct {
 	OldBranchExists bool            `json:"old_branch_exists"`
 }
 
+// checkoutHeadMode controls how checkout updates HEAD and branch references.
+type checkoutHeadMode int
+
+const (
+	headAttach checkoutHeadMode = iota // attach HEAD to the checked-out branch (or detach)
+	headMove                           // move the current branch/HEAD (reset --hard)
+	headKeep                           // leave HEAD and refs untouched (merge conflict state)
+)
+
 // Checkout replaces tracked working-tree files and updates HEAD and the index.
 // Every target file is materialized before the working tree is touched. Existing
 // files and metadata are backed up so an error or interrupted process can roll
 // the operation back on the next mutating command.
 func (r *Repository) Checkout(ctx context.Context, revision string, force bool) (Manifest, error) {
-	return r.checkout(ctx, revision, force, false)
+	return r.checkout(ctx, revision, force, headAttach)
 }
 
-func (r *Repository) checkout(ctx context.Context, revision string, force, preserveHead bool) (Manifest, error) {
+func (r *Repository) checkout(ctx context.Context, revision string, force bool, headMode checkoutHeadMode) (Manifest, error) {
 	lock, err := r.lock("checkout")
 	if err != nil {
 		return Manifest{}, err
@@ -59,7 +68,7 @@ func (r *Repository) checkout(ctx context.Context, revision string, force, prese
 	if err != nil {
 		return Manifest{}, err
 	}
-	if preserveHead {
+	if headMode != headAttach {
 		checkoutBranch = ""
 	}
 	status, err := r.WorktreeStatus(ctx)
@@ -166,7 +175,7 @@ func (r *Repository) checkout(ctx context.Context, revision string, force, prese
 		_ = os.RemoveAll(txnDir)
 		return Manifest{}, err
 	}
-	if preserveHead {
+	if headMode == headMove {
 		head, headErr := r.Head()
 		if headErr != nil {
 			_ = os.RemoveAll(txnDir)
@@ -227,10 +236,14 @@ func (r *Repository) checkout(ctx context.Context, revision string, force, prese
 	if err := r.saveIndex(index); err != nil {
 		return rollback(err)
 	}
-	if preserveHead {
+	switch headMode {
+	case headMove:
 		err = r.setHead(target.ID)
-	} else {
+	case headAttach:
 		err = r.setCheckoutHead(checkoutBranch, target.ID)
+	case headKeep:
+		// HEAD and branch refs stay untouched; the caller (e.g. a conflicted
+		// merge) records its own state separately.
 	}
 	if err != nil {
 		return rollback(err)

@@ -185,11 +185,36 @@ func (r *Repository) CommitIndex(message string) (CommitResult, error) {
 	if parentErr != nil && !strings.Contains(parentErr.Error(), "no snapshots") {
 		return result, parentErr
 	}
+	pendingMerge, merging, err := r.loadMergeState()
+	if err != nil {
+		return result, err
+	}
 	rootTree, err := r.buildTree(index.Files, true)
 	if err != nil {
 		return result, err
 	}
-	if parent != "" {
+	if merging {
+		// Refuse to conclude while a conflicted path still holds the
+		// auto-generated conflict-marker content.
+		indexByPath := fileMap(index.Files)
+		var unresolved []string
+		for _, conflict := range pendingMerge.Conflicts {
+			file, ok := indexByPath[conflict.Path]
+			if !ok {
+				continue
+			}
+			if blobID(blobFromFile(file)) == conflict.Blob {
+				unresolved = append(unresolved, conflict.Path)
+			}
+		}
+		if len(unresolved) != 0 {
+			return result, fmt.Errorf("unresolved merge conflicts (resolve and 'mit add' them): %v", unresolved)
+		}
+		if message == "" {
+			message = pendingMerge.Message
+		}
+	}
+	if parent != "" && !merging {
 		head, err := r.loadManifest(parent)
 		if err != nil {
 			return result, err
@@ -211,12 +236,20 @@ func (r *Repository) CommitIndex(message string) (CommitResult, error) {
 		Tree:        rootTree,
 		Files:       append([]File(nil), index.Files...),
 	}
+	if merging {
+		manifest.MergeParents = []string{pendingMerge.Theirs}
+	}
 	manifest.ID = manifestID(manifest)
 	if err := r.writeManifest(manifest); err != nil {
 		return result, err
 	}
 	if err := r.setHead(manifest.ID); err != nil {
 		return result, err
+	}
+	if merging {
+		if err := r.clearMergeState(); err != nil {
+			return result, err
+		}
 	}
 	result.Manifest = manifest
 	return result, nil

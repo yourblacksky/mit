@@ -560,41 +560,64 @@ func (r *Repository) loadTreeOrEmpty(id string) (Tree, error) {
 	return r.loadTree(id)
 }
 
+// mergeLabels names the two sides inside conflict markers.
+type mergeLabels struct {
+	ours   string
+	theirs string
+}
+
+// mergeOutcome accumulates the result of a recursive tree merge.
+type mergeOutcome struct {
+	textConflicts   []string
+	binaryConflicts []string
+	markers         map[string]string // conflicted path -> blob ID with markers
+}
+
+func (o *mergeOutcome) conflicts() []string {
+	if len(o.binaryConflicts) != 0 {
+		return o.binaryConflicts
+	}
+	return o.textConflicts
+}
+
 // mergeTreeIDs performs a three-way merge of two trees against their common
-// ancestor. Equal subtree hashes short-circuit whole directories. It returns
-// the merged root tree ID plus any conflicting paths.
-func (r *Repository) mergeTreeIDs(baseID, oursID, theirsID string) (string, []string, error) {
-	merged, conflicts, err := r.mergeTreesRecursive(baseID, oursID, theirsID, "")
+// ancestor. Equal subtree hashes short-circuit whole directories. Text files
+// modified on both sides are merged line by line; conflicts keep conflict
+// markers in a synthesized blob recorded in the outcome.
+func (r *Repository) mergeTreeIDs(baseID, oursID, theirsID string, labels mergeLabels) (string, *mergeOutcome, error) {
+	outcome := &mergeOutcome{markers: make(map[string]string)}
+	merged, err := r.mergeTreesRecursive(baseID, oursID, theirsID, "", labels, outcome)
 	if err != nil {
 		return "", nil, err
 	}
-	if len(conflicts) != 0 {
-		sort.Strings(conflicts)
-		return "", conflicts, nil
+	sort.Strings(outcome.textConflicts)
+	sort.Strings(outcome.binaryConflicts)
+	if len(outcome.binaryConflicts) != 0 {
+		return "", outcome, nil
 	}
-	return merged, nil, nil
+	return merged, outcome, nil
 }
 
-func (r *Repository) mergeTreesRecursive(baseID, oursID, theirsID, prefix string) (string, []string, error) {
+func (r *Repository) mergeTreesRecursive(baseID, oursID, theirsID, prefix string, labels mergeLabels, outcome *mergeOutcome) (string, error) {
 	switch {
 	case oursID == theirsID:
-		return oursID, nil, nil
+		return oursID, nil
 	case baseID == oursID:
-		return theirsID, nil, nil
+		return theirsID, nil
 	case baseID == theirsID:
-		return oursID, nil, nil
+		return oursID, nil
 	}
 	baseTree, err := r.loadTreeOrEmpty(baseID)
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
 	oursTree, err := r.loadTreeOrEmpty(oursID)
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
 	theirsTree, err := r.loadTreeOrEmpty(theirsID)
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
 	baseEntries, oursEntries, theirsEntries := baseTree.entryMap(), oursTree.entryMap(), theirsTree.entryMap()
 	names := make(map[string]bool, len(baseEntries)+len(oursEntries)+len(theirsEntries))
@@ -629,7 +652,7 @@ func (r *Repository) mergeTreesRecursive(baseID, oursID, theirsID, prefix string
 				(theirsOK && !theirsTreeEntry && oursOK && oursTreeEntry) ||
 				(baseOK && baseEntry.Type == "tree" && ((oursOK && !oursTreeEntry) || (theirsOK && !theirsTreeEntry))) {
 				if !optionalEntryEqual(oursEntry, oursOK, theirsEntry, theirsOK) {
-					conflicts = append(conflicts, path)
+					outcome.binaryConflicts = append(outcome.binaryConflicts, path)
 					continue
 				}
 			}
@@ -644,54 +667,128 @@ func (r *Repository) mergeTreesRecursive(baseID, oursID, theirsID, prefix string
 			if theirsTreeEntry {
 				childTheirs = theirsEntry.ID
 			}
-			mergedChild, childConflicts, err := r.mergeTreesRecursive(childBase, childOurs, childTheirs, path+"/")
+			mergedChild, err := r.mergeTreesRecursive(childBase, childOurs, childTheirs, path+"/", labels, outcome)
 			if err != nil {
-				return "", nil, err
+				return "", err
 			}
-			conflicts = append(conflicts, childConflicts...)
 			if mergedChild != "" {
 				mergedEntries = append(mergedEntries, TreeEntry{Name: name, Type: "tree", ID: mergedChild})
 			}
 			continue
 		}
 
-		merged, keep, conflict, err := r.mergeBlobEntries(baseEntry, baseOK, oursEntry, oursOK, theirsEntry, theirsOK, path)
+		merged, keep, err := r.mergeBlobEntries(baseEntry, baseOK, oursEntry, oursOK, theirsEntry, theirsOK, path, labels, outcome)
 		if err != nil {
-			return "", nil, err
-		}
-		if conflict {
-			conflicts = append(conflicts, path)
-			continue
+			return "", err
 		}
 		if keep {
 			mergedEntries = append(mergedEntries, TreeEntry{Name: name, Type: "blob", ID: merged})
 		}
 	}
-	if len(conflicts) != 0 {
-		return "", conflicts, nil
+	if len(outcome.binaryConflicts) != 0 || len(conflicts) != 0 {
+		return "", nil
 	}
 	id, err := r.writeTree(Tree{Version: treeVersion, Entries: mergedEntries})
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
-	return id, nil, nil
+	return id, nil
 }
 
 func optionalEntryEqual(a TreeEntry, aOK bool, b TreeEntry, bOK bool) bool {
 	return aOK == bOK && (!aOK || a == b)
 }
 
-// mergeBlobEntries applies the file-level three-way rule. It returns the
-// winning blob ID (or the merged blob for text merges in later versions),
-// whether an entry should be kept, and whether the path conflicts.
-func (r *Repository) mergeBlobEntries(baseEntry TreeEntry, baseOK bool, oursEntry TreeEntry, oursOK bool, theirsEntry TreeEntry, theirsOK bool, path string) (string, bool, bool, error) {
+// mergeBlobEntries applies the file-level three-way rule. When both sides
+// changed a text file relative to the base, it runs a line-level diff3 merge
+// and stores the merged (or conflict-marked) content as a new blob.
+func (r *Repository) mergeBlobEntries(baseEntry TreeEntry, baseOK bool, oursEntry TreeEntry, oursOK bool, theirsEntry TreeEntry, theirsOK bool, path string, labels mergeLabels, outcome *mergeOutcome) (string, bool, error) {
 	switch {
 	case optionalEntryEqual(oursEntry, oursOK, theirsEntry, theirsOK):
-		return oursEntry.ID, oursOK, false, nil
+		return oursEntry.ID, oursOK, nil
 	case optionalEntryEqual(oursEntry, oursOK, baseEntry, baseOK):
-		return theirsEntry.ID, theirsOK, false, nil
+		return theirsEntry.ID, theirsOK, nil
 	case optionalEntryEqual(theirsEntry, theirsOK, baseEntry, baseOK):
-		return oursEntry.ID, oursOK, false, nil
+		return oursEntry.ID, oursOK, nil
 	}
-	return "", false, true, nil
+	// Both sides changed the path relative to the base. Only attempt content
+	// merge when the file exists on both sides; modify/delete stays a
+	// whole-file conflict.
+	if !oursOK || !theirsOK {
+		outcome.binaryConflicts = append(outcome.binaryConflicts, path)
+		return "", false, nil
+	}
+	mergedID, clean, err := r.mergeBlobContents(baseEntry, baseOK, oursEntry, theirsEntry, path, labels)
+	if err != nil {
+		return "", false, err
+	}
+	if mergedID == "" {
+		outcome.binaryConflicts = append(outcome.binaryConflicts, path)
+		return "", false, nil
+	}
+	if !clean {
+		outcome.textConflicts = append(outcome.textConflicts, path)
+		outcome.markers[path] = mergedID
+	}
+	return mergedID, true, nil
 }
+
+// mergeBlobContents assembles base/ours/theirs file contents and attempts a
+// line-level merge. It returns "" when content merge is not applicable
+// (binary data or oversized inputs), leaving the whole-file conflict to the
+// caller.
+func (r *Repository) mergeBlobContents(baseEntry TreeEntry, baseOK bool, oursEntry, theirsEntry TreeEntry, path string, labels mergeLabels) (string, bool, error) {
+	oursBlob, err := r.loadBlob(oursEntry.ID)
+	if err != nil {
+		return "", false, err
+	}
+	theirsBlob, err := r.loadBlob(theirsEntry.ID)
+	if err != nil {
+		return "", false, err
+	}
+	if oursBlob.Size > maxTextMergeSize || theirsBlob.Size > maxTextMergeSize {
+		return "", false, nil
+	}
+	var baseContent []byte
+	if baseOK {
+		baseBlob, err := r.loadBlob(baseEntry.ID)
+		if err != nil {
+			return "", false, err
+		}
+		if baseBlob.Size > maxTextMergeSize {
+			return "", false, nil
+		}
+		baseContent, err = r.assembleBlob(baseBlob)
+		if err != nil {
+			return "", false, err
+		}
+	}
+	oursContent, err := r.assembleBlob(oursBlob)
+	if err != nil {
+		return "", false, err
+	}
+	theirsContent, err := r.assembleBlob(theirsBlob)
+	if err != nil {
+		return "", false, err
+	}
+	if isBinaryData(baseContent) || isBinaryData(oursContent) || isBinaryData(theirsContent) {
+		return "", false, nil
+	}
+	mergedLines, clean := mergeText(
+		splitLines(baseContent), splitLines(oursContent), splitLines(theirsContent),
+		labels.ours, labels.theirs)
+	var content strings.Builder
+	for _, line := range mergedLines {
+		content.WriteString(line)
+	}
+	mergedBlob, err := r.ingestBytes([]byte(content.String()), path, oursBlob.Mode)
+	if err != nil {
+		return "", false, err
+	}
+	id, err := r.writeBlob(mergedBlob)
+	if err != nil {
+		return "", false, err
+	}
+	return id, clean, nil
+}
+

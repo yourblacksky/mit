@@ -2,8 +2,12 @@ package repo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -15,15 +19,68 @@ type MergeResult struct {
 
 type MergeConflictError struct {
 	Paths []string
+	// Text is true when the conflicts are line-level text conflicts: merged
+	// files (with conflict markers) have been written to the working tree
+	// and index, MERGE_STATE records the pending merge, and HEAD has not
+	// moved. Resolve the markers, stage the files, and commit.
+	Text bool
 }
 
 func (e *MergeConflictError) Error() string {
 	return fmt.Sprintf("merge conflict in %d path(s): %v", len(e.Paths), e.Paths)
 }
 
-// Merge performs a three-way tree merge. Because MIT primarily manages binary
-// assets, paths changed differently on both sides are reported without
-// modifying the index or working tree.
+// mergeState records a merge stopped by text conflicts (Git's MERGE_HEAD).
+type mergeState struct {
+	Theirs    string                `json:"theirs"`
+	Message   string                `json:"message"`
+	Conflicts []mergeStateConflict  `json:"conflicts"`
+}
+
+type mergeStateConflict struct {
+	Path string `json:"path"`
+	Blob string `json:"blob"` // blob ID of the auto-generated marker content
+}
+
+func (r *Repository) mergeStatePath() string {
+	return filepath.Join(r.MetaDir, "MERGE_STATE.json")
+}
+
+func (r *Repository) loadMergeState() (mergeState, bool, error) {
+	var state mergeState
+	raw, err := os.ReadFile(r.mergeStatePath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return state, false, nil
+	}
+	if err != nil {
+		return state, false, err
+	}
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return state, false, fmt.Errorf("decode MERGE_STATE: %w", err)
+	}
+	return state, true, nil
+}
+
+func (r *Repository) saveMergeState(state mergeState) error {
+	raw, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicReplace(r.mergeStatePath(), append(raw, '\n'), 0o644)
+}
+
+func (r *Repository) clearMergeState() error {
+	err := os.Remove(r.mergeStatePath())
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// Merge performs a three-way tree merge. Text files changed on both sides are
+// merged line by line; remaining text conflicts are written to the working
+// tree with conflict markers and recorded in MERGE_STATE without moving HEAD.
+// Binary conflicts keep the safe behavior of rejecting the merge outright.
 func (r *Repository) Merge(ctx context.Context, revision, message string) (MergeResult, error) {
 	var result MergeResult
 	status, err := r.WorktreeStatus(ctx)
@@ -38,6 +95,11 @@ func (r *Repository) Merge(ctx context.Context, revision, message string) (Merge
 	}
 	if len(status.Staged) != 0 || len(status.Unstaged) != 0 {
 		return result, errors.New("cannot merge with staged or unstaged changes")
+	}
+	if _, pending, err := r.loadMergeState(); err != nil {
+		return result, err
+	} else if pending {
+		return result, errors.New("you have not concluded your merge (MERGE_STATE exists); resolve conflicts and commit")
 	}
 	ours, err := r.loadManifest(status.Head)
 	if err != nil {
@@ -86,12 +148,16 @@ func (r *Repository) Merge(ctx context.Context, revision, message string) (Merge
 	if err != nil {
 		return result, err
 	}
-	mergedTree, conflicts, err := r.mergeTreeIDs(baseTree, oursTree, theirsTree)
+	if message == "" {
+		message = fmt.Sprintf("Merge %s into %s", revision, status.Branch)
+	}
+	mergedTree, outcome, err := r.mergeTreeIDs(baseTree, oursTree, theirsTree,
+		mergeLabels{ours: "HEAD", theirs: revision})
 	if err != nil {
 		return result, err
 	}
-	if len(conflicts) != 0 {
-		return result, &MergeConflictError{Paths: conflicts}
+	if len(outcome.binaryConflicts) != 0 {
+		return result, &MergeConflictError{Paths: outcome.binaryConflicts}
 	}
 	merged, err := r.flattenTree(mergedTree)
 	if err != nil {
@@ -105,9 +171,6 @@ func (r *Repository) Merge(ctx context.Context, revision, message string) (Merge
 				return result, fmt.Errorf("untracked file would be overwritten by merge: %s", path)
 			}
 		}
-	}
-	if message == "" {
-		message = fmt.Sprintf("Merge %s into %s", revision, status.Branch)
 	}
 	manifest := Manifest{
 		Version:      manifestVersionTree,
@@ -130,6 +193,23 @@ func (r *Repository) Merge(ctx context.Context, revision, message string) (Merge
 	_ = lock.Release()
 	if writeErr != nil {
 		return result, writeErr
+	}
+	if len(outcome.textConflicts) != 0 {
+		// Line-level conflicts: update the working tree and index with the
+		// merged content (conflict markers included), keep HEAD in place, and
+		// record the pending merge so the next commit becomes the merge commit.
+		if _, err := r.checkout(ctx, manifest.ID, true, headKeep); err != nil {
+			return result, err
+		}
+		state := mergeState{Theirs: theirs.ID, Message: message}
+		for _, path := range outcome.textConflicts {
+			state.Conflicts = append(state.Conflicts,
+				mergeStateConflict{Path: path, Blob: outcome.markers[path]})
+		}
+		if err := r.saveMergeState(state); err != nil {
+			return result, err
+		}
+		return result, &MergeConflictError{Paths: outcome.textConflicts, Text: true}
 	}
 	checkedOut, err := r.Reset(ctx, manifest.ID, ResetHard)
 	if err != nil {

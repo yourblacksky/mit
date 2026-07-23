@@ -495,9 +495,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			var conflict *repo.MergeConflictError
 			if errors.As(err, &conflict) {
-				fmt.Fprintln(stderr, "CONFLICT (binary): both sides modified:")
-				for _, path := range conflict.Paths {
-					fmt.Fprintln(stderr, "  "+path)
+				if conflict.Text {
+					for _, path := range conflict.Paths {
+						fmt.Fprintf(stderr, "CONFLICT (content): Merge conflict in %s\n", path)
+					}
+					fmt.Fprintln(stderr, "Automatic merge failed; fix conflicts, 'mit add' the resolved files, and then 'mit commit'.")
+				} else {
+					fmt.Fprintln(stderr, "CONFLICT (binary): both sides modified:")
+					for _, path := range conflict.Paths {
+						fmt.Fprintln(stderr, "  "+path)
+					}
 				}
 			}
 			return err

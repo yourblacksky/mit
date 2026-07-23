@@ -257,7 +257,9 @@ func TestThreeWayMergeAndBinaryConflict(t *testing.T) {
 	if _, err := r.CreateBranch("conflict-side", ""); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, leftPath, []byte("main conflict value"))
+	mainBinary := append([]byte("main conflict value"), 0x00, 0x01, 0x02)
+	sideBinary := append([]byte("side conflict value"), 0x00, 0x03, 0x04)
+	writeFile(t, leftPath, mainBinary)
 	if _, err := r.Add(ctx, []string{leftPath}); err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +270,7 @@ func TestThreeWayMergeAndBinaryConflict(t *testing.T) {
 	if _, err := r.Checkout(ctx, "conflict-side", false); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, leftPath, []byte("side conflict value"))
+	writeFile(t, leftPath, sideBinary)
 	if _, err := r.Add(ctx, []string{leftPath}); err != nil {
 		t.Fatal(err)
 	}
@@ -280,12 +282,12 @@ func TestThreeWayMergeAndBinaryConflict(t *testing.T) {
 	}
 	_, err = r.Merge(ctx, "conflict-side", "")
 	var conflict *MergeConflictError
-	if !errors.As(err, &conflict) || len(conflict.Paths) != 1 || conflict.Paths[0] != "left.bin" {
-		t.Fatalf("expected left.bin conflict, got %v", err)
+	if !errors.As(err, &conflict) || conflict.Text || len(conflict.Paths) != 1 || conflict.Paths[0] != "left.bin" {
+		t.Fatalf("expected binary left.bin conflict, got %v", err)
 	}
 	head, _ := r.Head()
 	unchanged, _ := os.ReadFile(leftPath)
-	if head.ID != mainConflict.Manifest.ID || string(unchanged) != "main conflict value" {
+	if head.ID != mainConflict.Manifest.ID || !bytes.Equal(unchanged, mainBinary) {
 		t.Fatal("conflicted merge modified HEAD or working tree")
 	}
 }
