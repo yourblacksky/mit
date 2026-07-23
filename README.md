@@ -30,7 +30,10 @@ MIT 同时提供三种远端入口：
 - 可回滚 checkout：先完整生成目标树，再备份并切换；中断后自动恢复
 - Git 风格 HEAD、分支、轻量 tag、detached HEAD 和 first-parent log
 - `diff` 进行二进制树比较，`reset` 支持 soft、mixed 和 hard 模式
-- 三方 merge、fast-forward、merge commit 和二进制冲突安全拒绝
+- 三方 merge、fast-forward、merge commit、文本逐行 diff3 合并（冲突标记 +
+  MERGE_STATE 冲突生命周期）和二进制冲突安全拒绝
+- `rebase` 按第一父链重放本地提交；`stash` 保存并恢复工作区状态
+- `pull` 默认 merge 策略整合远端，可选 `--rebase` 或 `--ff-only`
 - `.mitignore` 忽略规则，已跟踪文件不受忽略规则影响
 - pack 文件与二进制扇出索引，显著减少大仓库的 inode 和文件打开开销
 - 安全 GC，只删除未被任何快照和暂存区引用的对象，并重写紧凑 pack
@@ -143,6 +146,7 @@ mit checkout [-f|--force] <commit>
 mit remote [-v]
 mit remote add <name> <url>
 mit remote remove <name>
+mit remote get-url <name>
 mit push [--force] [<remote> [<branch>]]
 mit pull [--rebase|--ff-only] [<remote> [<branch>]]
 mit serve [--listen <address>] [--token <token>]
@@ -306,6 +310,8 @@ DAG 检查和传输 merge 历史。
 | `POST` | `/mit/v1/objects/batch` | 批量查询远端缺失对象 |
 | `PUT/GET` | `/mit/v1/objects/{sha256}` | 上传或下载单个 CDC 块 |
 | `PUT/GET` | `/mit/v1/snapshots/{id}` | 上传或下载快照清单 |
+| `PUT/GET` | `/mit/v1/trees/{id}` | 上传或下载 tree 对象 |
+| `PUT/GET` | `/mit/v1/blobs/{id}` | 上传或下载 blob 对象 |
 | `PUT/GET` | `/mit/v1/refs/heads/{branch}` | CAS 更新或读取分支 |
 
 push 流程：
@@ -512,6 +518,10 @@ PNG 已压缩且整体落在一个 CDC 块中，因此这次修改替换了完�
 ├── HEAD              # 当前分支或 detached commit
 ├── config.json
 ├── index.json        # 暂存区
+├── remotes.json      # 远端名称到 URL 的映射
+├── MERGE_STATE.json  # 未完成的冲突合并（解决后删除）
+├── stash.json        # stash 栈
+├── LOCK              # 仓库写锁
 ├── objects/          # 内容哈希寻址的 loose 数据块
 ├── packs/            # pack 数据与二进制索引
 ├── snapshots/        # commit 清单（v2 只含元数据与根 tree 哈希）
@@ -520,7 +530,8 @@ PNG 已压缩且整体落在一个 CDC 块中，因此这次修改替换了完�
 ├── refs/
 │   ├── heads/        # 本地分支
 │   ├── tags/         # 轻量 tag
-│   └── remotes/      # 远端跟踪分支
+│   ├── remotes/      # 远端跟踪分支
+│   └── stash         # stash 栈顶引用
 ├── lfs/              # Git LFS 文件到 CDC 块的映射
 ├── git/              # git wire 层的 ID 映射、推送的原始 git 对象与临时文件
 └── transactions/     # checkout/reset 崩溃恢复事务
