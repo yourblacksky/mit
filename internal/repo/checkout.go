@@ -442,13 +442,3 @@ func restoreOptional(path string, data []byte, exists bool) error {
 	}
 	return atomicReplace(path, data, 0o644)
 }
-
-func removeEmptyParents(dir, stop string) {
-	for !samePath(dir, stop) {
-		err := os.Remove(dir)
-		if err != nil {
-			return
-		}
-		dir = filepath.Dir(dir)
-	}
-}

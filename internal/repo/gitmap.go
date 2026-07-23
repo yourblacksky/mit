@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -311,86 +310,6 @@ func (s *gitMapStore) synthBlobSHA(mitBlobID string, blob Blob) (string, error) 
 		return "", err
 	}
 	return sha, nil
-}
-
-// streamBlobChunks writes a blob's chunk contents to w in order.
-func (r *Repository) streamBlobChunks(blob Blob, w io.Writer) error {
-	var written int64
-	for _, ref := range blob.Chunks {
-		data, err := r.getObject(ref.ID)
-		if err != nil {
-			return err
-		}
-		if len(data) != ref.Size {
-			return fmt.Errorf("chunk %s size mismatch", ref.ID)
-		}
-		if _, err := w.Write(data); err != nil {
-			return err
-		}
-		written += int64(len(data))
-	}
-	if written != blob.Size {
-		return fmt.Errorf("blob size mismatch: want %d, got %d", blob.Size, written)
-	}
-	return nil
-}
-
-// blobReader streams a mit blob as one ReadCloser (used for pack generation).
-type blobReader struct {
-	r      *Repository
-	blob   Blob
-	index  int
-	chunk  []byte
-	offset int
-}
-
-func (r *Repository) openBlobStream(blob Blob) io.ReadCloser {
-	return &blobReader{r: r, blob: blob}
-}
-
-func (b *blobReader) Read(p []byte) (int, error) {
-	for b.offset >= len(b.chunk) {
-		if b.index >= len(b.blob.Chunks) {
-			return 0, io.EOF
-		}
-		data, err := b.r.getObject(b.blob.Chunks[b.index].ID)
-		if err != nil {
-			return 0, err
-		}
-		if len(data) != b.blob.Chunks[b.index].Size {
-			return 0, fmt.Errorf("chunk %s size mismatch", b.blob.Chunks[b.index].ID)
-		}
-		b.chunk = data
-		b.offset = 0
-		b.index++
-	}
-	n := copy(p, b.chunk[b.offset:])
-	b.offset += n
-	return n, nil
-}
-
-func (b *blobReader) Close() error { return nil }
-
-// --- git object access for the wire handlers ---
-
-// gitCommitSource returns the wire bytes of a commit: the original pushed
-// object when stored, otherwise the deterministic synthesis.
-func (s *gitMapStore) commitBytes(sha string) ([]byte, error) {
-	if raw, err := s.readRaw(gitRawCommit, sha); err == nil {
-		return raw, nil
-	}
-	snapshotID, err := s.snapshotForCommit(sha)
-	if err != nil {
-		return nil, fmt.Errorf("unknown git commit %s", shortGitSHA(sha))
-	}
-	raw, synthSHA, err := s.synthCommit(snapshotID)
-	if err != nil {
-		return nil, err
-	}
-	if synthSHA != sha {
-		return nil, fmt.Errorf("git commit mapping inconsistency: %s synthesized to %s", shortGitSHA(sha), shortGitSHA(synthSHA))
-	}
-	return raw, nil
 }
 
 // gitTreeSource returns the wire bytes of a tree (raw when pushed,

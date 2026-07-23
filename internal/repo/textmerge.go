@@ -2,14 +2,7 @@ package repo
 
 import (
 	"bytes"
-	"encoding/hex"
-	"errors"
-	"fmt"
-	"io"
-	"path/filepath"
 	"strings"
-
-	"github.com/hj/mit/internal/chunker"
 )
 
 // maxTextMergeSize caps the inputs of a line-level merge; larger files fall
@@ -212,53 +205,4 @@ func hasConflictMarkers(content []byte) bool {
 		}
 	}
 	return false
-}
-
-// assembleBlob reconstructs a blob's full content from its chunks.
-func (r *Repository) assembleBlob(blob Blob) ([]byte, error) {
-	var content bytes.Buffer
-	content.Grow(int(blob.Size))
-	for _, ref := range blob.Chunks {
-		data, err := r.getObject(ref.ID)
-		if err != nil {
-			return nil, err
-		}
-		if len(data) != ref.Size {
-			return nil, fmt.Errorf("chunk %s size mismatch", ref.ID)
-		}
-		content.Write(data)
-	}
-	if int64(content.Len()) != blob.Size {
-		return nil, fmt.Errorf("blob size mismatch: want %d, got %d", blob.Size, content.Len())
-	}
-	return content.Bytes(), nil
-}
-
-// ingestBytes chunks and stores in-memory content as if it were a file at rel
-// (used for merge results), returning the assembled blob.
-func (r *Repository) ingestBytes(data []byte, rel string, mode uint32) (Blob, error) {
-	splitter, err := chunker.New(bytes.NewReader(data), chunker.Config{})
-	if err != nil {
-		return Blob{}, err
-	}
-	blob := Blob{Version: blobVersion, Mode: mode, Size: int64(len(data))}
-	fileHash := r.newHasher()
-	compress := !alreadyCompressed[strings.ToLower(filepath.Ext(rel))]
-	for {
-		chunk, err := splitter.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return Blob{}, err
-		}
-		_, _ = fileHash.Write(chunk)
-		id, _, _, err := r.putObject(chunk, compress)
-		if err != nil {
-			return Blob{}, err
-		}
-		blob.Chunks = append(blob.Chunks, ChunkRef{ID: id, Size: len(chunk)})
-	}
-	blob.SHA256 = hex.EncodeToString(fileHash.Sum(nil))
-	return blob, nil
 }
