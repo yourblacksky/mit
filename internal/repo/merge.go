@@ -2,12 +2,8 @@ package repo
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
-	"reflect"
-	"sort"
 	"time"
 )
 
@@ -58,7 +54,7 @@ func (r *Repository) Merge(ctx context.Context, revision, message string) (Merge
 	if ancestor, err := r.isAncestor(ours.ID, theirs.ID); err != nil {
 		return result, err
 	} else if ancestor {
-		targetFiles := fileMap(theirs.Files)
+		targetFiles := fileMap(mustFiles(r, theirs))
 		for _, path := range status.Untracked {
 			if _, conflict := targetFiles[path]; conflict {
 				return result, fmt.Errorf("untracked file would be overwritten by merge: %s", path)
@@ -78,12 +74,31 @@ func (r *Repository) Merge(ctx context.Context, revision, message string) (Merge
 	if err != nil {
 		return result, err
 	}
-	merged, conflicts := mergeTrees(base.Files, ours.Files, theirs.Files)
+	baseTree, err := r.manifestTreeID(base)
+	if err != nil {
+		return result, err
+	}
+	oursTree, err := r.manifestTreeID(ours)
+	if err != nil {
+		return result, err
+	}
+	theirsTree, err := r.manifestTreeID(theirs)
+	if err != nil {
+		return result, err
+	}
+	mergedTree, conflicts, err := r.mergeTreeIDs(baseTree, oursTree, theirsTree)
+	if err != nil {
+		return result, err
+	}
 	if len(conflicts) != 0 {
 		return result, &MergeConflictError{Paths: conflicts}
 	}
+	merged, err := r.flattenTree(mergedTree)
+	if err != nil {
+		return result, err
+	}
 	mergedMap := fileMap(merged)
-	oursMap := fileMap(ours.Files)
+	oursMap := fileMap(mustFiles(r, ours))
 	for _, path := range status.Untracked {
 		if _, inMerged := mergedMap[path]; inMerged {
 			if _, alreadyTracked := oursMap[path]; !alreadyTracked {
@@ -95,80 +110,42 @@ func (r *Repository) Merge(ctx context.Context, revision, message string) (Merge
 		message = fmt.Sprintf("Merge %s into %s", revision, status.Branch)
 	}
 	manifest := Manifest{
-		Version:      formatVersion,
+		Version:      manifestVersionTree,
 		Parent:       ours.ID,
 		MergeParents: []string{theirs.ID},
 		CreatedAt:    time.Now().UTC(),
 		Message:      message,
+		Tree:         mergedTree,
 		Files:        merged,
 	}
 	for _, file := range merged {
 		manifest.LogicalSize += file.Size
 	}
 	manifest.ID = manifestID(manifest)
-	raw, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return result, err
-	}
 	lock, err := r.lock("merge")
 	if err != nil {
 		return result, err
 	}
-	writeErr := atomicWrite(r.snapshotPath(manifest.ID), append(raw, '\n'), 0o444)
+	writeErr := r.writeManifest(manifest)
 	_ = lock.Release()
-	if writeErr != nil && !errors.Is(writeErr, fs.ErrExist) {
+	if writeErr != nil {
 		return result, writeErr
 	}
 	checkedOut, err := r.Reset(ctx, manifest.ID, ResetHard)
 	if err != nil {
 		return result, err
 	}
+	checkedOut.Files = merged
 	result.Manifest = checkedOut
 	return result, nil
 }
 
-func mergeTrees(baseFiles, oursFiles, theirsFiles []File) ([]File, []string) {
-	base, ours, theirs := fileMap(baseFiles), fileMap(oursFiles), fileMap(theirsFiles)
-	paths := make(map[string]bool)
-	for path := range base {
-		paths[path] = true
+func mustFiles(r *Repository, m Manifest) []File {
+	if m.Version < manifestVersionTree {
+		return m.Files
 	}
-	for path := range ours {
-		paths[path] = true
-	}
-	for path := range theirs {
-		paths[path] = true
-	}
-	var merged []File
-	var conflicts []string
-	for path := range paths {
-		baseFile, baseOK := base[path]
-		ourFile, ourOK := ours[path]
-		theirFile, theirOK := theirs[path]
-		switch {
-		case optionalFileEqual(ourFile, ourOK, theirFile, theirOK):
-			if ourOK {
-				merged = append(merged, ourFile)
-			}
-		case optionalFileEqual(ourFile, ourOK, baseFile, baseOK):
-			if theirOK {
-				merged = append(merged, theirFile)
-			}
-		case optionalFileEqual(theirFile, theirOK, baseFile, baseOK):
-			if ourOK {
-				merged = append(merged, ourFile)
-			}
-		default:
-			conflicts = append(conflicts, path)
-		}
-	}
-	sort.Slice(merged, func(i, j int) bool { return merged[i].Path < merged[j].Path })
-	sort.Strings(conflicts)
-	return merged, conflicts
-}
-
-func optionalFileEqual(a File, aOK bool, b File, bOK bool) bool {
-	return aOK == bOK && (!aOK || reflect.DeepEqual(a, b))
+	files, _ := r.manifestFiles(m)
+	return files
 }
 
 func (r *Repository) mergeBase(left, right string) (Manifest, error) {

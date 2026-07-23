@@ -52,6 +52,8 @@ func (r *Repository) HTTPHandler(options ServerOptions) http.Handler {
 	mux.HandleFunc("/mit/v1/objects/batch", r.handleObjectBatch)
 	mux.HandleFunc("/mit/v1/objects/", r.handleProtocolObject)
 	mux.HandleFunc("/mit/v1/snapshots/", r.handleProtocolSnapshot)
+	mux.HandleFunc("/mit/v1/trees/", r.handleProtocolTree)
+	mux.HandleFunc("/mit/v1/blobs/", r.handleProtocolBlob)
 	mux.HandleFunc("/mit/v1/refs/heads/", r.handleProtocolRef)
 	r.registerLFSHandlers(mux)
 	if options.Token == "" {
@@ -209,6 +211,122 @@ func (r *Repository) handleProtocolSnapshot(w http.ResponseWriter, request *http
 	}
 }
 
+func (r *Repository) handleProtocolTree(w http.ResponseWriter, request *http.Request) {
+	r.handleProtocolMeta(w, request, "/mit/v1/trees/", "application/vnd.mit.tree+json", r.treePath, r.storeTreeRaw)
+}
+
+func (r *Repository) handleProtocolBlob(w http.ResponseWriter, request *http.Request) {
+	r.handleProtocolMeta(w, request, "/mit/v1/blobs/", "application/vnd.mit.blob+json", r.blobPath, r.storeBlobRaw)
+}
+
+// handleProtocolMeta serves the content-addressed tree/blob metadata objects.
+func (r *Repository) handleProtocolMeta(w http.ResponseWriter, request *http.Request, prefix, contentType string, pathOf func(string) string, store func(string, []byte) (bool, error)) {
+	id := strings.TrimPrefix(request.URL.Path, prefix)
+	if !validHash(id) {
+		writeHTTPError(w, http.StatusBadRequest, "invalid object id")
+		return
+	}
+	switch request.Method {
+	case http.MethodGet:
+		raw, err := os.ReadFile(pathOf(id))
+		if errors.Is(err, fs.ErrNotExist) {
+			writeHTTPError(w, http.StatusNotFound, "object not found")
+			return
+		}
+		if err != nil {
+			writeHTTPError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("ETag", `"`+id+`"`)
+		_, _ = w.Write(raw)
+	case http.MethodPut:
+		raw, err := io.ReadAll(http.MaxBytesReader(w, request.Body, 64<<20))
+		if err != nil {
+			writeHTTPError(w, http.StatusRequestEntityTooLarge, "object is too large")
+			return
+		}
+		r.writeMu.Lock()
+		defer r.writeMu.Unlock()
+		lock, err := r.lock("http metadata upload")
+		if err != nil {
+			writeHTTPError(w, http.StatusConflict, err.Error())
+			return
+		}
+		defer lock.Release()
+		created, err := store(id, raw)
+		if err != nil {
+			writeHTTPError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		if created {
+			w.WriteHeader(http.StatusCreated)
+		} else {
+			w.WriteHeader(http.StatusNoContent)
+		}
+	default:
+		methodNotAllowed(w, http.MethodGet+", "+http.MethodPut)
+	}
+}
+
+// storeTreeRaw validates and stores an uploaded tree object.
+func (r *Repository) storeTreeRaw(id string, raw []byte) (bool, error) {
+	var tree Tree
+	if err := json.Unmarshal(raw, &tree); err != nil {
+		return false, err
+	}
+	if tree.Version != treeVersion || treeID(tree) != id {
+		return false, errors.New("tree checksum or format is invalid")
+	}
+	if err := validateTreeEntries(tree.Entries); err != nil {
+		return false, err
+	}
+	return r.storeMetaIfAbsent(r.treePath(id), raw)
+}
+
+// storeBlobRaw validates and stores an uploaded blob object.
+func (r *Repository) storeBlobRaw(id string, raw []byte) (bool, error) {
+	var blob Blob
+	if err := json.Unmarshal(raw, &blob); err != nil {
+		return false, err
+	}
+	if blob.Version != blobVersion || blobID(blob) != id {
+		return false, errors.New("blob checksum or format is invalid")
+	}
+	if blob.Size < 0 || !validHash(blob.SHA256) {
+		return false, errors.New("blob size or checksum is invalid")
+	}
+	var size int64
+	for _, chunk := range blob.Chunks {
+		if !validHash(chunk.ID) || chunk.Size < 0 {
+			return false, errors.New("invalid chunk in blob")
+		}
+		size += int64(chunk.Size)
+	}
+	if size != blob.Size {
+		return false, errors.New("blob size mismatch")
+	}
+	return r.storeMetaIfAbsent(r.blobPath(id), raw)
+}
+
+func (r *Repository) storeMetaIfAbsent(path string, raw []byte) (bool, error) {
+	if _, err := os.Stat(path); err == nil {
+		return false, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return false, err
+	}
+	if err := atomicWrite(path, append([]byte(nil), raw...), 0o444); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 func (r *Repository) handleProtocolRef(w http.ResponseWriter, request *http.Request) {
 	name, err := url.PathUnescape(strings.TrimPrefix(request.URL.Path, "/mit/v1/refs/heads/"))
 	if err != nil || validateRefName(name) != nil {
@@ -285,8 +403,16 @@ func (r *Repository) storeSnapshot(id string, raw []byte) (bool, error) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		return false, err
 	}
-	if manifest.Version != formatVersion || manifest.ID != id || manifestID(manifest) != id {
+	validVersion := manifest.Version == manifestVersionFlat || manifest.Version == manifestVersionTree
+	if !validVersion || manifest.ID != id || manifestID(manifest) != id {
 		return false, errors.New("snapshot checksum or format is invalid")
+	}
+	if manifest.Version >= manifestVersionTree {
+		// The tree/blob closure is fully validated when a branch reference is
+		// updated; here we only require a well-formed root reference.
+		if !validHash(manifest.Tree) {
+			return false, errors.New("snapshot root tree is invalid")
+		}
 	}
 	for _, file := range manifest.Files {
 		if _, err := safeJoin(r.Root, file.Path); err != nil {
@@ -384,22 +510,28 @@ func (r *Repository) validateCommitClosure(commit, stop string) error {
 		if err != nil {
 			return fmt.Errorf("missing snapshot %s: %w", commit, err)
 		}
-		for _, file := range manifest.Files {
-			if _, err := safeJoin(r.Root, file.Path); err != nil {
-				return err
+		if manifest.Version >= manifestVersionTree {
+			if err := r.validateTreeClosure(manifest.Tree); err != nil {
+				return fmt.Errorf("snapshot %s: %w", commit, err)
 			}
-			var size int64
-			for _, chunk := range file.Chunks {
-				if !validHash(chunk.ID) || chunk.Size < 0 {
-					return fmt.Errorf("invalid chunk in %s", file.Path)
+		} else {
+			for _, file := range manifest.Files {
+				if _, err := safeJoin(r.Root, file.Path); err != nil {
+					return err
 				}
-				size += int64(chunk.Size)
-				if !r.hasObject(chunk.ID) {
-					return fmt.Errorf("object %s referenced by %s is missing", chunk.ID, file.Path)
+				var size int64
+				for _, chunk := range file.Chunks {
+					if !validHash(chunk.ID) || chunk.Size < 0 {
+						return fmt.Errorf("invalid chunk in %s", file.Path)
+					}
+					size += int64(chunk.Size)
+					if !r.hasObject(chunk.ID) {
+						return fmt.Errorf("object %s referenced by %s is missing", chunk.ID, file.Path)
+					}
 				}
-			}
-			if size != file.Size {
-				return fmt.Errorf("file size mismatch in %s", file.Path)
+				if size != file.Size {
+					return fmt.Errorf("file size mismatch in %s", file.Path)
+				}
 			}
 		}
 		for _, parent := range manifestParents(manifest) {
@@ -417,6 +549,62 @@ func (r *Repository) validateCommitClosure(commit, stop string) error {
 		return fmt.Errorf("new history does not contain expected commit %s", shortHash(stop))
 	}
 	return nil
+}
+
+// validateTreeClosure recursively validates that a tree closure is complete on
+// the server: every tree/blob exists, paths are safe, chunk references are
+// well-formed, sizes add up, and every referenced chunk object is present.
+func (r *Repository) validateTreeClosure(rootID string) error {
+	if rootID == "" {
+		return errors.New("snapshot has no root tree")
+	}
+	state := make(map[string]uint8)
+	var walk func(id, prefix string) error
+	walk = func(id, prefix string) error {
+		if state[id] == 1 {
+			return errors.New("tree cycle detected")
+		}
+		if state[id] == 2 {
+			return nil
+		}
+		state[id] = 1
+		tree, err := r.loadTree(id)
+		if err != nil {
+			return fmt.Errorf("missing or invalid tree %s", id)
+		}
+		for _, entry := range tree.Entries {
+			path := prefix + entry.Name
+			if _, err := safeJoin(r.Root, path); err != nil {
+				return err
+			}
+			if entry.Type == "tree" {
+				if err := walk(entry.ID, path+"/"); err != nil {
+					return err
+				}
+				continue
+			}
+			blob, err := r.loadBlob(entry.ID)
+			if err != nil {
+				return fmt.Errorf("missing or invalid blob %s", entry.ID)
+			}
+			var size int64
+			for _, chunk := range blob.Chunks {
+				if !validHash(chunk.ID) || chunk.Size < 0 {
+					return fmt.Errorf("invalid chunk in %s", path)
+				}
+				size += int64(chunk.Size)
+				if !r.hasObject(chunk.ID) {
+					return fmt.Errorf("object %s referenced by %s is missing", chunk.ID, path)
+				}
+			}
+			if size != blob.Size {
+				return fmt.Errorf("file size mismatch in %s", path)
+			}
+		}
+		state[id] = 2
+		return nil
+	}
+	return walk(rootID, "")
 }
 
 func (r *Repository) isAncestor(ancestor, descendant string) (bool, error) {

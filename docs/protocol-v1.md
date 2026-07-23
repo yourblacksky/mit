@@ -128,8 +128,41 @@ Content-Type: application/vnd.mit.snapshot+json
 A snapshot is the repository's canonical JSON manifest. Its `id` field and URL
 ID must equal SHA-256 of the canonical manifest with the `id` field cleared.
 
+Two manifest versions exist:
+
+- **Version 1 (legacy, read-compatible)**: the manifest inlines the complete
+  `files` list and the checksum covers it.
+- **Version 2**: the manifest carries a `tree` field with the root tree hash
+  and no inline `files`; the checksum is computed without `files`. File data
+  lives in content-addressed tree/blob objects (below).
+
 Snapshots are immutable. Uploading an existing valid ID succeeds without
 creating a second copy.
+
+## Trees and blobs
+
+Version 2 manifests reference a Merkle DAG of metadata objects:
+
+```http
+PUT /mit/v1/trees/{id}
+GET /mit/v1/trees/{id}
+Content-Type: application/vnd.mit.tree+json
+
+PUT /mit/v1/blobs/{id}
+GET /mit/v1/blobs/{id}
+Content-Type: application/vnd.mit.blob+json
+```
+
+A **blob** records one file's mode, size, whole-file SHA-256, and ordered CDC
+chunk list. A **tree** records the named entries of one directory
+(`{"name", "type": "blob"|"tree", "id"}`), sorted by name. The URL ID is
+SHA-256 of the canonical JSON encoding. The server validates checksums, entry
+names (no `/`, `\`, `.`, `..`), entry ordering, chunk references, and sizes;
+the full closure (all subtrees, blobs, and chunks present) is verified when a
+branch reference is updated.
+
+Unchanged directories reuse the same tree hash across commits, so pushes and
+pulls only transfer the tree/blob objects along the changed paths.
 
 ## Branch references
 
@@ -173,9 +206,10 @@ Reference conflicts and non-fast-forward updates return `409`.
 1. Read the remote branch.
 2. Verify the remote commit is an ancestor of the local commit.
 3. Walk local snapshots from the new commit back to the remote commit.
-4. Collect referenced object IDs.
+4. Collect referenced object IDs plus the tree/blob objects of version 2
+   manifests.
 5. Batch-query object IDs and upload only the `missing` set.
-6. Upload snapshots from oldest to newest.
+6. Upload tree/blob objects, then snapshots from oldest to newest.
 7. CAS-update the branch using the ID read in step 1.
 
 If the transfer stops before step 7, the remote branch is unchanged. Uploaded
@@ -185,12 +219,13 @@ immutable objects and snapshots make the next attempt resumable.
 
 1. Read the remote branch.
 2. Download missing snapshot manifests.
-3. Re-scan every fetched manifest, including manifests left by interrupted
+3. Download the missing tree/blob closure of each version 2 manifest.
+4. Re-scan every fetched manifest, including manifests left by interrupted
    transfers.
-4. Download only locally missing objects.
-5. Verify fast-forward and untracked-file safety.
-6. Transactionally update the working tree, index, and current branch.
-7. Update `refs/remotes/{remote}/{branch}`.
+5. Download only locally missing objects.
+6. Verify fast-forward and untracked-file safety.
+7. Transactionally update the working tree, index, and current branch.
+8. Update `refs/remotes/{remote}/{branch}`.
 
 Clone initializes an empty repository, registers `origin`, discovers the
 default branch, and runs the same pull flow.

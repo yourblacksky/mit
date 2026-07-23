@@ -12,7 +12,12 @@ type Manifest struct {
 	CreatedAt    time.Time `json:"created_at"`
 	Message      string    `json:"message,omitempty"`
 	LogicalSize  int64     `json:"logical_size"`
-	Files        []File    `json:"files"`
+	// Tree is the root tree object hash (version 2 manifests). Files is the
+	// legacy inline file list (version 1 manifests). New commits always write
+	// version 2; Files is kept populated in memory for convenience but is
+	// omitted from stored version 2 snapshots.
+	Tree  string `json:"tree,omitempty"`
+	Files []File `json:"files,omitempty"`
 }
 
 type File struct {

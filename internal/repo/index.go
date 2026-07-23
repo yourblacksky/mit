@@ -185,30 +185,34 @@ func (r *Repository) CommitIndex(message string) (CommitResult, error) {
 	if parentErr != nil && !strings.Contains(parentErr.Error(), "no snapshots") {
 		return result, parentErr
 	}
+	rootTree, err := r.buildTree(index.Files, true)
+	if err != nil {
+		return result, err
+	}
 	if parent != "" {
 		head, err := r.loadManifest(parent)
 		if err != nil {
 			return result, err
 		}
-		if reflect.DeepEqual(head.Files, index.Files) {
+		headTree, err := r.manifestTreeID(head)
+		if err != nil {
+			return result, err
+		}
+		if headTree == rootTree {
 			return result, errors.New("nothing to commit, working tree clean")
 		}
 	}
 	manifest := Manifest{
-		Version:     formatVersion,
+		Version:     manifestVersionTree,
 		Parent:      parent,
 		CreatedAt:   time.Now().UTC(),
 		Message:     message,
 		LogicalSize: index.LogicalSize,
+		Tree:        rootTree,
 		Files:       append([]File(nil), index.Files...),
 	}
 	manifest.ID = manifestID(manifest)
-	raw, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return result, err
-	}
-	raw = append(raw, '\n')
-	if err := atomicWrite(r.snapshotPath(manifest.ID), raw, 0o444); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := r.writeManifest(manifest); err != nil {
 		return result, err
 	}
 	if err := r.setHead(manifest.ID); err != nil {
@@ -229,6 +233,7 @@ func (r *Repository) WorktreeStatus(ctx context.Context) (Status, error) {
 		return result, err
 	}
 	var headFiles []File
+	var headTree string
 	headState, stateErr := r.Head()
 	if stateErr == nil {
 		result.Head = headState.ID
@@ -239,9 +244,31 @@ func (r *Repository) WorktreeStatus(ctx context.Context) (Status, error) {
 		if err != nil {
 			return result, err
 		}
-		headFiles = manifest.Files
+		headTree, err = r.manifestTreeID(manifest)
+		if err != nil {
+			return result, err
+		}
 	}
-	result.Staged = compareTrees(headFiles, index.Files)
+	// Merkle fast path: identical root hashes mean nothing is staged.
+	if headTree != "" {
+		indexTree, err := r.buildTree(index.Files, false)
+		if err != nil {
+			return result, err
+		}
+		if indexTree != headTree {
+			manifest, err := r.loadManifest(result.Head)
+			if err != nil {
+				return result, err
+			}
+			headFiles, err = r.manifestFiles(manifest)
+			if err != nil {
+				return result, err
+			}
+			result.Staged = compareTrees(headFiles, index.Files)
+		}
+	} else {
+		result.Staged = compareTrees(nil, index.Files)
+	}
 
 	indexMap := fileMap(index.Files)
 	seen := make(map[string]bool)

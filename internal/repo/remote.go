@@ -32,6 +32,7 @@ type TransferResult struct {
 	ObjectsTransferred int
 	ObjectBytes        int64
 	Snapshots          int
+	MetaObjects        int
 }
 
 type HTTPClient struct {
@@ -173,7 +174,14 @@ func (r *Repository) Push(ctx context.Context, remoteName, branch string, force 
 		return result, err
 	}
 	objectSet := make(map[string]struct{})
+	metaSet := make(map[string]string) // id -> "tree" | "blob"
 	for _, manifest := range manifests {
+		if manifest.Version >= manifestVersionTree {
+			if err := r.collectTreeObjects(manifest.Tree, objectSet, metaSet); err != nil {
+				return result, err
+			}
+			continue
+		}
 		for _, file := range manifest.Files {
 			for _, chunk := range file.Chunks {
 				objectSet[chunk.ID] = struct{}{}
@@ -201,6 +209,35 @@ func (r *Repository) Push(ctx context.Context, remoteName, branch string, force 
 	}
 	result.ObjectsTransferred = len(missing)
 	result.ObjectBytes = bytesSent
+	// Upload blob/tree metadata; children were constructed post-order, but the
+	// server only validates the full closure at the reference update, so any
+	// order is acceptable.
+	metaIDs := make([]string, 0, len(metaSet))
+	for id := range metaSet {
+		metaIDs = append(metaIDs, id)
+	}
+	sort.Strings(metaIDs)
+	for _, id := range metaIDs {
+		var raw []byte
+		var readErr error
+		if metaSet[id] == "tree" {
+			raw, readErr = os.ReadFile(r.treePath(id))
+		} else {
+			raw, readErr = os.ReadFile(r.blobPath(id))
+		}
+		if readErr != nil {
+			return result, readErr
+		}
+		if metaSet[id] == "tree" {
+			err = client.PutTree(ctx, id, raw)
+		} else {
+			err = client.PutBlob(ctx, id, raw)
+		}
+		if err != nil {
+			return result, err
+		}
+		result.MetaObjects++
+	}
 	for _, manifest := range manifests {
 		raw, err := os.ReadFile(r.snapshotPath(manifest.ID))
 		if err != nil {
@@ -291,11 +328,30 @@ func (r *Repository) Pull(ctx context.Context, remoteName, branch string) (Trans
 		if err != nil {
 			return result, err
 		}
+		if manifest.Version >= manifestVersionTree {
+			meta, err := r.fetchMetaClosure(ctx, client, manifest.Tree)
+			if err != nil {
+				return result, err
+			}
+			result.MetaObjects += meta
+		}
 		fetched = append(fetched, manifest)
 		queue = append(queue, manifestParents(manifest)...)
 	}
 	objectSet := make(map[string]struct{})
 	for _, manifest := range fetched {
+		if manifest.Version >= manifestVersionTree {
+			chunks := make(map[string]struct{})
+			if err := r.walkTreeChunks(manifest.Tree, chunks); err != nil {
+				return result, err
+			}
+			for id := range chunks {
+				if !r.hasObject(id) {
+					objectSet[id] = struct{}{}
+				}
+			}
+			continue
+		}
 		for _, file := range manifest.Files {
 			for _, chunk := range file.Chunks {
 				if !r.hasObject(chunk.ID) {
@@ -347,7 +403,7 @@ func (r *Repository) Pull(ctx context.Context, remoteName, branch string) (Trans
 	if err != nil {
 		return result, err
 	}
-	targetFiles := fileMap(target.Files)
+	targetFiles := fileMap(mustFiles(r, target))
 	for _, path := range initialStatus.Untracked {
 		if _, conflict := targetFiles[path]; conflict {
 			return result, fmt.Errorf("untracked file would be overwritten by pull: %s", path)
@@ -357,6 +413,97 @@ func (r *Repository) Pull(ctx context.Context, remoteName, branch string) (Trans
 		return result, err
 	}
 	return result, nil
+}
+
+// collectTreeObjects walks a tree closure and records every referenced chunk
+// ID in chunks and every tree/blob object ID in meta (id -> kind).
+func (r *Repository) collectTreeObjects(rootID string, chunks map[string]struct{}, meta map[string]string) error {
+	if rootID == "" {
+		return nil
+	}
+	state := make(map[string]uint8)
+	var walk func(id string) error
+	walk = func(id string) error {
+		if state[id] == 1 {
+			return errors.New("tree cycle detected")
+		}
+		if state[id] == 2 {
+			return nil
+		}
+		state[id] = 1
+		tree, err := r.loadTree(id)
+		if err != nil {
+			return err
+		}
+		meta[id] = "tree"
+		for _, entry := range tree.Entries {
+			if entry.Type == "tree" {
+				if err := walk(entry.ID); err != nil {
+					return err
+				}
+				continue
+			}
+			blob, err := r.loadBlob(entry.ID)
+			if err != nil {
+				return err
+			}
+			meta[entry.ID] = "blob"
+			for _, chunk := range blob.Chunks {
+				chunks[chunk.ID] = struct{}{}
+			}
+		}
+		state[id] = 2
+		return nil
+	}
+	return walk(rootID)
+}
+
+// fetchMetaClosure downloads any missing tree/blob objects referenced by a
+// root tree and returns how many were transferred.
+func (r *Repository) fetchMetaClosure(ctx context.Context, client *HTTPClient, rootID string) (int, error) {
+	transferred := 0
+	queue := []string{rootID}
+	seen := make(map[string]bool)
+	for len(queue) != 0 {
+		id := queue[0]
+		queue = queue[1:]
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if !r.hasTree(id) {
+			raw, err := client.GetTree(ctx, id)
+			if err != nil {
+				return transferred, err
+			}
+			if _, err := r.storeTreeRaw(id, raw); err != nil {
+				return transferred, err
+			}
+			transferred++
+		}
+		tree, err := r.loadTree(id)
+		if err != nil {
+			return transferred, err
+		}
+		for _, entry := range tree.Entries {
+			if entry.Type == "tree" {
+				queue = append(queue, entry.ID)
+				continue
+			}
+			if r.hasBlob(entry.ID) {
+				continue
+			}
+			raw, err := client.GetBlob(ctx, entry.ID)
+			if err != nil {
+				return transferred, err
+			}
+			if _, err := r.storeBlobRaw(entry.ID, raw); err != nil {
+				return transferred, err
+			}
+			transferred++
+		}
+	}
+	return transferred, nil
 }
 
 func (r *Repository) manifestsForPush(localID, stopID string) ([]Manifest, error) {
@@ -526,6 +673,39 @@ func (c *HTTPClient) PutSnapshot(ctx context.Context, id string, raw []byte) err
 
 func (c *HTTPClient) GetSnapshot(ctx context.Context, id string) ([]byte, error) {
 	return c.getBytes(ctx, "/mit/v1/snapshots/"+id, 64<<20)
+}
+
+func (c *HTTPClient) PutTree(ctx context.Context, id string, raw []byte) error {
+	return c.putMeta(ctx, "/mit/v1/trees/"+id, "application/vnd.mit.tree+json", raw)
+}
+
+func (c *HTTPClient) GetTree(ctx context.Context, id string) ([]byte, error) {
+	return c.getBytes(ctx, "/mit/v1/trees/"+id, 64<<20)
+}
+
+func (c *HTTPClient) PutBlob(ctx context.Context, id string, raw []byte) error {
+	return c.putMeta(ctx, "/mit/v1/blobs/"+id, "application/vnd.mit.blob+json", raw)
+}
+
+func (c *HTTPClient) GetBlob(ctx context.Context, id string) ([]byte, error) {
+	return c.getBytes(ctx, "/mit/v1/blobs/"+id, 64<<20)
+}
+
+func (c *HTTPClient) putMeta(ctx context.Context, path, contentType string, raw []byte) error {
+	request, err := c.request(ctx, http.MethodPut, path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Content-Type", contentType)
+	response, err := c.Client.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusCreated && response.StatusCode != http.StatusNoContent {
+		return responseError(response)
+	}
+	return nil
 }
 
 func (c *HTTPClient) getBytes(ctx context.Context, path string, limit int64) ([]byte, error) {

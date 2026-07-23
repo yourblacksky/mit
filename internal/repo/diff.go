@@ -36,7 +36,10 @@ func (r *Repository) Diff(ctx context.Context, revisions []string, cached bool) 
 			revision = revisions[0]
 		}
 		if manifest, err := r.resolveManifest(revision); err == nil {
-			oldFiles = manifest.Files
+			oldFiles, err = r.manifestFiles(manifest)
+			if err != nil {
+				return nil, err
+			}
 		} else if revision != "HEAD" {
 			return nil, err
 		}
@@ -49,8 +52,11 @@ func (r *Repository) Diff(ctx context.Context, revisions []string, cached bool) 
 		if resolveErr != nil {
 			return nil, resolveErr
 		}
-		oldFiles = manifest.Files
-		newFiles, err = r.workingFiles(ctx, unionFiles(manifest.Files, index.Files))
+		oldFiles, err = r.manifestFiles(manifest)
+		if err != nil {
+			return nil, err
+		}
+		newFiles, err = r.workingFiles(ctx, unionFiles(oldFiles, index.Files))
 	case len(revisions) == 2:
 		oldManifest, resolveErr := r.resolveManifest(revisions[0])
 		if resolveErr != nil {
@@ -60,7 +66,19 @@ func (r *Repository) Diff(ctx context.Context, revisions []string, cached bool) 
 		if resolveErr != nil {
 			return nil, resolveErr
 		}
-		oldFiles, newFiles = oldManifest.Files, newManifest.Files
+		// Tree manifests are compared subtree by subtree; equal subtree
+		// hashes short-circuit entire unchanged directories.
+		if oldManifest.Version >= manifestVersionTree && newManifest.Version >= manifestVersionTree {
+			return r.diffTreeIDs(oldManifest.Tree, newManifest.Tree)
+		}
+		oldFiles, err = r.manifestFiles(oldManifest)
+		if err != nil {
+			return nil, err
+		}
+		newFiles, err = r.manifestFiles(newManifest)
+		if err != nil {
+			return nil, err
+		}
 	default:
 		return nil, errors.New("diff accepts at most two revisions")
 	}

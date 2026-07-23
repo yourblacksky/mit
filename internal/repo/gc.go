@@ -62,6 +62,12 @@ func (r *Repository) reachableObjects() (map[string]struct{}, error) {
 		return nil, err
 	}
 	for _, manifest := range manifests {
+		if manifest.Version >= manifestVersionTree {
+			if err := r.walkTreeChunks(manifest.Tree, reachable); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		for _, file := range manifest.Files {
 			for _, chunk := range file.Chunks {
 				reachable[chunk.ID] = struct{}{}

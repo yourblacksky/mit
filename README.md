@@ -20,7 +20,10 @@ MIT 同时提供两种远端入口：
 - SHA-256 内容寻址与跨文件、跨快照全局去重
 - Zstandard 块压缩
 - 对 GLB、FLAC、KTX2、WebP、ZIP、ZST 等已压缩格式自动跳过二次压缩
-- JSON 快照清单、父快照关系、短 ID 查找
+- Merkle 树对象：commit 引用根 tree，tree 递归引用子 tree 和 blob，diff、merge
+  和 status 的成本与变化的子树成正比而不是仓库规模
+- 向后兼容读取 v1 扁平 JSON 快照清单（见下文「快照与树对象」）
+- 父快照关系、短 ID 查找
 - 仓库写锁，阻止并发的 `add`、`commit`、`checkout` 和 `gc`
 - 可回滚 checkout：先完整生成目标树，再备份并切换；中断后自动恢复
 - Git 风格 HEAD、分支、轻量 tag、detached HEAD 和 first-parent log
@@ -400,7 +403,9 @@ PNG 已压缩且整体落在一个 CDC 块中，因此这次修改替换了完�
 ├── index.json        # 暂存区
 ├── objects/          # SHA-256 寻址的 loose 数据块
 ├── packs/            # pack 数据与二进制索引
-├── snapshots/        # 完整文件树清单
+├── snapshots/        # commit 清单（v2 只含元数据与根 tree 哈希）
+├── trees/            # 目录 tree 对象（Merkle 树）
+├── blobs/            # 文件 blob 对象（模式、大小、块列表）
 ├── refs/
 │   ├── heads/        # 本地分支
 │   ├── tags/         # 轻量 tag
@@ -408,6 +413,30 @@ PNG 已压缩且整体落在一个 CDC 块中，因此这次修改替换了完�
 ├── lfs/              # Git LFS 文件到 CDC 块的映射
 └── transactions/     # checkout/reset 崩溃恢复事务
 ```
+
+## 快照与树对象
+
+v2 快照不再内联完整文件清单，而是引用一个根 tree 对象：
+
+```text
+commit ──> 根 tree ──┬──> 子 tree ──> blob（文件元数据 + CDC 块列表）
+                     └──> blob
+```
+
+tree 和 blob 都由规范化 JSON 的 SHA-256 内容寻址，未变化的目录在新提交中
+直接复用旧的子树哈希。因此：
+
+- `diff <a> <b>` 只下钻哈希不同的子树，成本与变化的目录成正比；
+- `merge` 对每个子树先做三方哈希比较，只有三方都不同的子树才递归；
+- `status` 先比较 index 与 HEAD 的根树哈希，相同则跳过逐文件比较；
+- `fsck` 会校验每个 tree/blob 的校验和、块尺寸和路径安全；
+- `gc`/`repack` 通过遍历 tree 计算数据块可达性；tree、blob 和快照属于
+  元数据，和数据块分开存放，不会被 gc 回收。
+
+旧仓库中的 v1 扁平清单仍然可以读取、恢复、作为父提交继续提交，也可以和
+v2 快照互相 diff/merge（合并时会现场把扁平清单转成树对象）。新提交一律写
+v2，无需显式迁移。push/pull 时 tree 和 blob 通过
+`/mit/v1/trees/{id}`、`/mit/v1/blobs/{id}` 端点随快照一起传输。
 
 每个快照都是完整视图，但物理存储只新增之前不存在的数据块。恢复时按清单读取并拼接
 块，不依赖逐版本应用补丁，因此不会出现很长的 delta 链。

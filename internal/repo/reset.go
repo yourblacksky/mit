@@ -33,8 +33,12 @@ func (r *Repository) Reset(ctx context.Context, revision string, mode ResetMode)
 		return Manifest{}, err
 	}
 	if mode == ResetMixed {
+		files, err := r.manifestFiles(target)
+		if err != nil {
+			return Manifest{}, err
+		}
 		index := indexFile{
-			Version: formatVersion, LogicalSize: target.LogicalSize, Files: append([]File(nil), target.Files...),
+			Version: formatVersion, LogicalSize: target.LogicalSize, Files: files,
 		}
 		if err := r.saveIndex(index); err != nil {
 			return Manifest{}, err

@@ -51,6 +51,10 @@ func (r *Repository) checkout(ctx context.Context, revision string, force, prese
 	if err != nil {
 		return Manifest{}, err
 	}
+	targetFiles, err := r.manifestFiles(target)
+	if err != nil {
+		return Manifest{}, err
+	}
 	_, checkoutBranch, _, err := r.resolveNamedRef(revision)
 	if err != nil {
 		return Manifest{}, err
@@ -65,7 +69,7 @@ func (r *Repository) checkout(ctx context.Context, revision string, force, prese
 	if !force && (len(status.Staged) > 0 || len(status.Unstaged) > 0) {
 		return Manifest{}, errors.New("local changes would be overwritten by checkout; commit them or use --force")
 	}
-	targetMap := fileMap(target.Files)
+	targetMap := fileMap(targetFiles)
 	if !force {
 		for _, path := range status.Untracked {
 			if _, overwritten := targetMap[path]; overwritten {
@@ -80,13 +84,16 @@ func (r *Repository) checkout(ctx context.Context, revision string, force, prese
 		if err != nil {
 			return Manifest{}, err
 		}
-		currentFiles = current.Files
+		currentFiles, err = r.manifestFiles(current)
+		if err != nil {
+			return Manifest{}, err
+		}
 	}
 	affectedSet := make(map[string]bool)
 	for _, file := range currentFiles {
 		affectedSet[file.Path] = true
 	}
-	for _, file := range target.Files {
+	for _, file := range targetFiles {
 		affectedSet[file.Path] = true
 	}
 	affected := make([]string, 0, len(affectedSet))
@@ -107,7 +114,7 @@ func (r *Repository) checkout(ctx context.Context, revision string, force, prese
 		// deliberately left for recoverTransactions if rollback itself fails.
 	}()
 
-	for _, file := range target.Files {
+	for _, file := range targetFiles {
 		if err := ctx.Err(); err != nil {
 			_ = os.RemoveAll(txnDir)
 			return Manifest{}, err
@@ -199,7 +206,7 @@ func (r *Repository) checkout(ctx context.Context, revision string, force, prese
 			return rollback(err)
 		}
 	}
-	for _, file := range target.Files {
+	for _, file := range targetFiles {
 		workPath, _ := safeJoin(r.Root, file.Path)
 		stagedPath, _ := safeJoin(newDir, file.Path)
 		if err := os.MkdirAll(filepath.Dir(workPath), 0o755); err != nil {
@@ -216,7 +223,7 @@ func (r *Repository) checkout(ctx context.Context, revision string, force, prese
 		}
 	}
 
-	index := indexFile{Version: formatVersion, LogicalSize: target.LogicalSize, Files: append([]File(nil), target.Files...)}
+	index := indexFile{Version: formatVersion, LogicalSize: target.LogicalSize, Files: append([]File(nil), targetFiles...)}
 	if err := r.saveIndex(index); err != nil {
 		return rollback(err)
 	}

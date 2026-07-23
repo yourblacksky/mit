@@ -54,6 +54,8 @@ func Init(dir string) (*Repository, error) {
 	for _, p := range []string{
 		filepath.Join(meta, "objects"),
 		filepath.Join(meta, "snapshots"),
+		filepath.Join(meta, "blobs"),
+		filepath.Join(meta, "trees"),
 		filepath.Join(meta, "refs"),
 		filepath.Join(meta, "refs", "heads"),
 		filepath.Join(meta, "refs", "tags"),
@@ -139,7 +141,7 @@ func (r *Repository) Commit(ctx context.Context, message string) (CommitResult, 
 
 	parent, _ := r.latestID()
 	manifest := Manifest{
-		Version: formatVersion, Parent: parent, CreatedAt: time.Now().UTC(), Message: message,
+		Version: manifestVersionTree, Parent: parent, CreatedAt: time.Now().UTC(), Message: message,
 	}
 
 	err = filepath.WalkDir(r.Root, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -183,13 +185,13 @@ func (r *Repository) Commit(ctx context.Context, message string) (CommitResult, 
 		return result, err
 	}
 	sort.Slice(manifest.Files, func(i, j int) bool { return manifest.Files[i].Path < manifest.Files[j].Path })
-	manifest.ID = manifestID(manifest)
-	raw, err := json.MarshalIndent(manifest, "", "  ")
+	rootTree, err := r.buildTree(manifest.Files, true)
 	if err != nil {
 		return result, err
 	}
-	raw = append(raw, '\n')
-	if err := atomicWrite(r.snapshotPath(manifest.ID), raw, 0o444); err != nil && !errors.Is(err, fs.ErrExist) {
+	manifest.Tree = rootTree
+	manifest.ID = manifestID(manifest)
+	if err := r.writeManifest(manifest); err != nil {
 		return result, err
 	}
 	if err := r.setHead(manifest.ID); err != nil {
@@ -303,7 +305,11 @@ func (r *Repository) Restore(ctx context.Context, revision, dest string, force b
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return Manifest{}, err
 	}
-	for _, file := range m.Files {
+	files, err := r.manifestFiles(m)
+	if err != nil {
+		return Manifest{}, err
+	}
+	for _, file := range files {
 		if err := ctx.Err(); err != nil {
 			return Manifest{}, err
 		}
@@ -416,6 +422,12 @@ func (r *Repository) Verify(ctx context.Context) (VerifyResult, error) {
 		}
 		manifestByID[m.ID] = m
 		result.Snapshots++
+		if m.Version >= manifestVersionTree {
+			if err := r.verifyTree(m.Tree, m.ID, referenced); err != nil {
+				return result, err
+			}
+			continue
+		}
 		for _, file := range m.Files {
 			var total int64
 			for _, ref := range file.Chunks {
@@ -581,10 +593,30 @@ func (r *Repository) loadManifest(id string) (Manifest, error) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return m, fmt.Errorf("decode snapshot %s: %w", id, err)
 	}
-	if m.Version != formatVersion || m.ID != id {
+	if (m.Version != manifestVersionFlat && m.Version != manifestVersionTree) || m.ID != id {
 		return m, fmt.Errorf("invalid snapshot %s", id)
 	}
+	if m.Version >= manifestVersionTree && !validHash(m.Tree) {
+		return m, fmt.Errorf("snapshot %s has an invalid root tree", id)
+	}
 	return m, nil
+}
+
+// writeManifest stores a snapshot. Version 2 snapshots omit the inline file
+// list; the file data lives in content-addressed tree/blob objects.
+func (r *Repository) writeManifest(manifest Manifest) error {
+	stored := manifest
+	if stored.Version >= manifestVersionTree {
+		stored.Files = nil
+	}
+	raw, err := json.MarshalIndent(stored, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := atomicWrite(r.snapshotPath(manifest.ID), append(raw, '\n'), 0o444); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return nil
 }
 
 func (r *Repository) latestID() (string, error) {
@@ -609,6 +641,11 @@ func (r *Repository) snapshotPath(id string) string {
 func manifestID(m Manifest) string {
 	copy := m
 	copy.ID = ""
+	if copy.Version >= manifestVersionTree {
+		// Version 2 snapshots are content-addressed without the inline file
+		// list; files are implied by the root tree hash.
+		copy.Files = nil
+	}
 	raw, _ := json.Marshal(copy)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
