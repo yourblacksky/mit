@@ -1,11 +1,18 @@
 # mit
 
-`mit` 是一个面向大二进制文件的本地增量快照工具。它采用类似 Git 的不可变快照，
-但文件内容使用内容定义分块（CDC）和全局块去重；修改文件中间的一小段内容时，
-通常只会产生少量新块。
+`mit` 是一个面向大二进制文件的增量版本管理工具。它保留 Git 熟悉的
+`add/commit/branch/tag/diff/reset/merge/push/pull/clone` 工作流，但文件内容使用
+内容定义分块（CDC）、SHA-256 全局去重和 Zstd 压缩。修改大文件中间的一小部分时，
+本地存储和 MIT 原生网络协议通常都只新增或传输受影响的块。
 
-这是第一阶段实现，目标是先打通可靠的本地存储内核。Git LFS 协议网关、远端同步、
-垃圾回收和加密尚未实现。
+MIT 同时提供两种远端入口：
+
+- MIT 原生 HTTP 协议：快照和二进制都由 MIT 管理，网络只传缺失块。
+- Git LFS 兼容层：代码、文本和 LFS 指针继续走标准 Git；二进制完整文件通过标准
+  LFS 上传，服务端再使用 MIT 分块、压缩和去重。
+
+项目目前适合本地素材库、实验环境和小团队验证。生产部署仍建议配合 HTTPS 反向代理、
+独立备份、权限控制和监控。
 
 ## 当前能力
 
@@ -18,6 +25,7 @@
 - 可回滚 checkout：先完整生成目标树，再备份并切换；中断后自动恢复
 - Git 风格 HEAD、分支、轻量 tag、detached HEAD 和 first-parent log
 - `diff` 进行二进制树比较，`reset` 支持 soft、mixed 和 hard 模式
+- 三方 merge、fast-forward、merge commit 和二进制冲突安全拒绝
 - `.mitignore` 忽略规则，已跟踪文件不受忽略规则影响
 - pack 文件与二进制扇出索引，显著减少大仓库的 inode 和文件打开开销
 - 安全 GC，只删除未被任何快照和暂存区引用的对象，并重写紧凑 pack
@@ -63,6 +71,7 @@ mit log
 # 分支、标签和二进制差异
 mit branch feature/assets
 mit checkout feature/assets
+mit merge main
 mit tag v1
 mit diff --stat main feature/assets
 
@@ -134,6 +143,31 @@ mit version
 `mit add .` 只暂存当前目录及其子目录；`mit add -A` 和 Git 一样暂存整个仓库的
 新增、修改和删除。`checkout` 会在存在未提交修改时拒绝覆盖，除非明确传入 `-f`。
 
+## 分叉与三方合并
+
+```bash
+mit branch feature/assets
+mit checkout feature/assets
+
+# 修改并提交二进制素材
+mit add assets/model.glb
+mit commit -m "update model"
+
+mit checkout main
+mit merge feature/assets
+```
+
+合并规则：
+
+- 当前提交是目标祖先：fast-forward。
+- 目标已经是当前提交祖先：`Already up to date`。
+- 两侧修改不同路径：以共同祖先执行三方树合并并生成 merge commit。
+- 同一路径只在一侧变化：采用变化侧。
+- 同一路径在两侧产生不同内容：报告二进制冲突，不移动 HEAD、不修改 index 和工作区。
+
+MIT 不会尝试把 PSD、GLB、PNG、MP4 等二进制内容拼在一起。当前也没有文本逐行冲突
+标记；文本文件两侧同时修改时同样按文件级冲突处理。
+
 ## 忽略文件
 
 仓库根目录的 `.mitignore` 使用常见的 Git ignore 写法：
@@ -196,6 +230,10 @@ reset 的行为与 Git 一致：
 
 因为 MIT 管理的是二进制内容，默认 diff 展示文件状态和前后大小，不尝试输出文本
 行级 patch。`--name-only`、`--name-status`、`--stat` 和 `--cached` 可用于脚本和 CI。
+
+merge commit 使用第一个父提交记录当前分支，并通过 `merge_parents` 保存其他父提交。
+`HEAD~N` 沿第一父链查找，`HEAD^2` 可选择第二父提交。`fsck`、push 和 pull 都按提交
+DAG 检查和传输 merge 历史。
 
 ## Pack 格式
 
@@ -312,14 +350,63 @@ LFS `oid` 是完整文件的 SHA-256。上传时服务端流式校验完整文�
 因此，大二进制高频版本迭代优先使用 MIT 原生协议；Git LFS 层用于兼容现有
 GitHub/GitLab/Gitee 工作流和 Git 工具链。
 
+Git + MIT LFS 的数据流是：
+
+```text
+代码、文本、LFS 指针字符串 ──标准 Git──> GitHub / GitLab / Gitee
+
+真实二进制 ──标准 Git LFS 完整文件上传──> MIT LFS 服务
+                                          └─> CDC 分块
+                                              SHA-256 去重
+                                              按需 Zstd 压缩
+```
+
+标准 Git LFS basic transfer 的网络单位是完整文件；不能把服务端分块去重误解为
+LFS 网络增量。需要网络块级增量时使用 `mit push/pull/clone`。
+
+## 实际混合素材测试
+
+公开测试仓库：[blasky/mit-tester](https://gitee.com/blasky/mit-tester)
+
+测试覆盖 TXT、Go 源码、PNG 和 MP4，包括顺序版本、历史恢复、分支分叉、无冲突
+三方合并、二进制冲突拒绝、repack 和 pack 后恢复。
+
+| 类型 | 基线大小 | 局部修改 | 新增存储 | 文件占比 |
+|---|---:|---|---:|---:|
+| TXT | 12,360,000 B | 中间修改一行 | 8.67 KiB | 0.0718% |
+| Go 源码 | 2,970,043 B | 中间修改一条记录 | 50.93 KiB | 1.7559% |
+| PNG | 215,387 B | 修改 64×64 区域并重新编码 | 210.37 KiB | 约 100% |
+| MP4 | 6,928,161 B | 修改 0.5 秒并重新编码 | 900.40 KiB | 13.3081% |
+
+PNG 已压缩且整体落在一个 CDC 块中，因此这次修改替换了完整块。这说明小型预压缩
+文件不一定能获得块级收益；TXT、源码和较大的 MP4 则复用了大部分旧块。
+
+十个快照的测试结果：
+
+- 214.33 MiB 逻辑历史
+- 84 个唯一对象
+- 8.94 MiB 实际存储
+- 约 23.98x 逻辑历史/存储比
+- repack 后 loose 对象为 0
+- repack 前后 `fsck` 均通过
+- 从 pack 恢复基线后，四类文件 SHA-256 全部一致
+
 `.mit/` 是仓库存储目录：
 
 ```text
 .mit/
+├── HEAD              # 当前分支或 detached commit
 ├── config.json
-├── objects/       # SHA-256 寻址的不可变数据块
-├── snapshots/     # 完整文件树清单
-└── refs/latest    # 最新快照
+├── index.json        # 暂存区
+├── objects/          # SHA-256 寻址的 loose 数据块
+├── packs/            # pack 数据与二进制索引
+├── snapshots/        # 完整文件树清单
+├── refs/
+│   ├── heads/        # 本地分支
+│   ├── tags/         # 轻量 tag
+│   └── remotes/      # 远端跟踪分支
+├── lfs/              # Git LFS 文件到 CDC 块的映射
+└── transactions/     # checkout/reset 崩溃恢复事务
 ```
 
 每个快照都是完整视图，但物理存储只新增之前不存在的数据块。恢复时按清单读取并拼接
@@ -331,6 +418,3 @@ GitHub/GitLab/Gitee 工作流和 Git 工具链。
 冲突拒绝，但还没有逐行文本冲突标记。符号链接、空目录、rebase、多仓库
 服务端、S3 后端会在后续版本补齐。checkout 暂不支持历史树中“同一路径从普通文件
 变成目录”这类结构转换。
-
-后续对接 GitHub、GitLab 或 Gitee 时，推荐在这个存储内核之上实现 Git LFS Batch
-API。Git 仓库存文本指针，`mit` 存真实内容和 CDC 块；无需伪造 Git wire protocol。
