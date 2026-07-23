@@ -406,6 +406,7 @@ func (r *Repository) Verify(ctx context.Context) (VerifyResult, error) {
 		return result, err
 	}
 	referenced := make(map[string]struct{})
+	manifestByID := make(map[string]Manifest, len(manifests))
 	for _, m := range manifests {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -413,6 +414,7 @@ func (r *Repository) Verify(ctx context.Context) (VerifyResult, error) {
 		if manifestID(m) != m.ID {
 			return result, fmt.Errorf("snapshot %s checksum mismatch", m.ID)
 		}
+		manifestByID[m.ID] = m
 		result.Snapshots++
 		for _, file := range m.Files {
 			var total int64
@@ -423,6 +425,36 @@ func (r *Repository) Verify(ctx context.Context) (VerifyResult, error) {
 			if total != file.Size {
 				return result, fmt.Errorf("file size mismatch in snapshot %s: %s", m.ID, file.Path)
 			}
+		}
+	}
+	state := make(map[string]uint8, len(manifestByID))
+	var visitManifest func(string) error
+	visitManifest = func(id string) error {
+		if id == "" {
+			return nil
+		}
+		if state[id] == 1 {
+			return fmt.Errorf("snapshot parent cycle at %s", id)
+		}
+		if state[id] == 2 {
+			return nil
+		}
+		manifest, ok := manifestByID[id]
+		if !ok {
+			return fmt.Errorf("snapshot parent %s is missing", id)
+		}
+		state[id] = 1
+		for _, parent := range manifestParents(manifest) {
+			if err := visitManifest(parent); err != nil {
+				return err
+			}
+		}
+		state[id] = 2
+		return nil
+	}
+	for id := range manifestByID {
+		if err := visitManifest(id); err != nil {
+			return result, err
 		}
 	}
 	index, err := r.loadIndex()
@@ -477,6 +509,7 @@ func (r *Repository) Verify(ctx context.Context) (VerifyResult, error) {
 func (r *Repository) resolveManifest(prefix string) (Manifest, error) {
 	if pos := strings.LastIndexAny(prefix, "~^"); pos > 0 {
 		base := prefix[:pos]
+		operator := prefix[pos]
 		countText := prefix[pos+1:]
 		count := 1
 		if countText != "" {
@@ -486,16 +519,23 @@ func (r *Repository) resolveManifest(prefix string) (Manifest, error) {
 			}
 			count = parsed
 		}
-		if prefix[pos] == '^' && count > 1 {
-			return Manifest{}, errors.New("merge-parent selection is not supported yet")
-		}
 		current, err := r.resolveManifest(base)
 		if err != nil {
 			return Manifest{}, err
 		}
+		if operator == '^' {
+			if count == 0 {
+				return current, nil
+			}
+			parents := manifestParents(current)
+			if count > len(parents) {
+				return Manifest{}, fmt.Errorf("revision %q has no parent %d", base, count)
+			}
+			return r.loadManifest(parents[count-1])
+		}
 		for i := 0; i < count; i++ {
 			if current.Parent == "" {
-				return Manifest{}, fmt.Errorf("revision %q has no parent at depth %d", base, i+1)
+				return Manifest{}, fmt.Errorf("revision %q has no first parent at depth %d", base, i+1)
 			}
 			current, err = r.loadManifest(current.Parent)
 			if err != nil {

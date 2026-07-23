@@ -3,6 +3,7 @@ package repo
 import (
 	"bytes"
 	"context"
+	"errors"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -190,5 +191,101 @@ func TestRepackAndReadPackedObjects(t *testing.T) {
 	}
 	if _, err := r.Verify(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestThreeWayMergeAndBinaryConflict(t *testing.T) {
+	root := t.TempDir()
+	r, err := Init(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ctx := context.Background()
+	leftPath := filepath.Join(root, "left.bin")
+	rightPath := filepath.Join(root, "right.bin")
+	writeFile(t, leftPath, []byte("left base"))
+	writeFile(t, rightPath, []byte("right base"))
+	if _, err := r.Add(ctx, []string{root}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.CommitIndex("base"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.CreateBranch("feature", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile(t, leftPath, []byte("left on main"))
+	if _, err := r.Add(ctx, []string{leftPath}); err != nil {
+		t.Fatal(err)
+	}
+	mainCommit, err := r.CommitIndex("main change")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Checkout(ctx, "feature", false); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, rightPath, []byte("right on feature"))
+	if _, err := r.Add(ctx, []string{rightPath}); err != nil {
+		t.Fatal(err)
+	}
+	featureCommit, err := r.CommitIndex("feature change")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Checkout(ctx, "main", false); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := r.Merge(ctx, "feature", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if merged.FastForward || merged.AlreadyMerged ||
+		merged.Manifest.Parent != mainCommit.Manifest.ID ||
+		len(merged.Manifest.MergeParents) != 1 ||
+		merged.Manifest.MergeParents[0] != featureCommit.Manifest.ID {
+		t.Fatalf("unexpected merge result: %+v", merged)
+	}
+	left, _ := os.ReadFile(leftPath)
+	right, _ := os.ReadFile(rightPath)
+	if string(left) != "left on main" || string(right) != "right on feature" {
+		t.Fatalf("merge content left=%q right=%q", left, right)
+	}
+
+	if _, err := r.CreateBranch("conflict-side", ""); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, leftPath, []byte("main conflict value"))
+	if _, err := r.Add(ctx, []string{leftPath}); err != nil {
+		t.Fatal(err)
+	}
+	mainConflict, err := r.CommitIndex("main conflict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Checkout(ctx, "conflict-side", false); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, leftPath, []byte("side conflict value"))
+	if _, err := r.Add(ctx, []string{leftPath}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.CommitIndex("side conflict"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Checkout(ctx, "main", false); err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.Merge(ctx, "conflict-side", "")
+	var conflict *MergeConflictError
+	if !errors.As(err, &conflict) || len(conflict.Paths) != 1 || conflict.Paths[0] != "left.bin" {
+		t.Fatalf("expected left.bin conflict, got %v", err)
+	}
+	head, _ := r.Head()
+	unchanged, _ := os.ReadFile(leftPath)
+	if head.ID != mainConflict.Manifest.ID || string(unchanged) != "main conflict value" {
+		t.Fatal("conflicted merge modified HEAD or working tree")
 	}
 }

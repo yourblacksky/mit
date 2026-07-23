@@ -116,6 +116,7 @@ mit tag [<tag> [<commit>]]
 mit tag -d <tag>
 mit diff [--cached|--stat|--name-status] [<commit> [<commit>]]
 mit reset [--soft|--mixed|--hard] [<commit>]
+mit merge [-m <message>] <commit>
 mit checkout [-f|--force] <commit>
 mit remote [-v]
 mit remote add <name> <url>
@@ -326,7 +327,8 @@ GitHub/GitLab/Gitee 工作流和 Git 工具链。
 
 ## 设计取舍
 
-目前只处理普通文件，tag 也是轻量 tag。符号链接、空目录、merge/rebase、多仓库
+目前只处理普通文件，tag 也是轻量 tag。三方 merge 支持无冲突文件合并和二进制
+冲突拒绝，但还没有逐行文本冲突标记。符号链接、空目录、rebase、多仓库
 服务端、S3 后端会在后续版本补齐。checkout 暂不支持历史树中“同一路径从普通文件
 变成目录”这类结构转换。
 

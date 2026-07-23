@@ -466,6 +466,51 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 		fmt.Fprintf(stdout, "HEAD is now at %s %s\n", shortID(manifest.ID), manifest.Message)
 		return nil
+	case "merge":
+		var revision, message string
+		mergeArgs := args[1:]
+		for i := 0; i < len(mergeArgs); i++ {
+			switch mergeArgs[i] {
+			case "-m":
+				if i+1 >= len(mergeArgs) {
+					return errors.New("option -m requires an argument")
+				}
+				i++
+				message = mergeArgs[i]
+			default:
+				if strings.HasPrefix(mergeArgs[i], "-") || revision != "" {
+					return errors.New("usage: mit merge [-m <message>] <commit>")
+				}
+				revision = mergeArgs[i]
+			}
+		}
+		if revision == "" {
+			return errors.New("usage: mit merge [-m <message>] <commit>")
+		}
+		r, err := repo.Open(".")
+		if err != nil {
+			return err
+		}
+		result, err := r.Merge(ctx, revision, message)
+		if err != nil {
+			var conflict *repo.MergeConflictError
+			if errors.As(err, &conflict) {
+				fmt.Fprintln(stderr, "CONFLICT (binary): both sides modified:")
+				for _, path := range conflict.Paths {
+					fmt.Fprintln(stderr, "  "+path)
+				}
+			}
+			return err
+		}
+		switch {
+		case result.FastForward:
+			fmt.Fprintf(stdout, "Fast-forward to %s\n", shortID(result.Manifest.ID))
+		case result.AlreadyMerged:
+			fmt.Fprintln(stdout, "Already up to date.")
+		default:
+			fmt.Fprintf(stdout, "Merge made commit %s\n", shortID(result.Manifest.ID))
+		}
+		return nil
 	case "checkout":
 		fs := flag.NewFlagSet("checkout", flag.ContinueOnError)
 		fs.SetOutput(stderr)
@@ -599,6 +644,7 @@ These are common mit commands used in the same way as git:
   tag                          Create, list, or delete tags
   diff                         Show changes between trees
   reset                        Reset HEAD, index, or working tree
+  merge                        Join two development histories
   checkout [-f] <branch|commit> Switch branches or restore working tree files
   remote                       Manage remote repositories
   push                         Update remote refs and transfer missing blocks

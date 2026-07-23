@@ -362,12 +362,24 @@ func (r *Repository) updateRemoteRef(name string, update refUpdateRequest) error
 }
 
 func (r *Repository) validateCommitClosure(commit, stop string) error {
-	seen := make(map[string]bool)
-	for commit != "" && commit != stop {
-		if seen[commit] {
+	state := make(map[string]uint8)
+	reachedStop := stop == ""
+	var visit func(string) error
+	visit = func(commit string) error {
+		if commit == "" {
+			return nil
+		}
+		if commit == stop {
+			reachedStop = true
+			return nil
+		}
+		if state[commit] == 1 {
 			return errors.New("snapshot parent cycle")
 		}
-		seen[commit] = true
+		if state[commit] == 2 {
+			return nil
+		}
+		state[commit] = 1
 		manifest, err := r.loadManifest(commit)
 		if err != nil {
 			return fmt.Errorf("missing snapshot %s: %w", commit, err)
@@ -390,30 +402,44 @@ func (r *Repository) validateCommitClosure(commit, stop string) error {
 				return fmt.Errorf("file size mismatch in %s", file.Path)
 			}
 		}
-		commit = manifest.Parent
+		for _, parent := range manifestParents(manifest) {
+			if err := visit(parent); err != nil {
+				return err
+			}
+		}
+		state[commit] = 2
+		return nil
 	}
-	if stop != "" && commit != stop {
+	if err := visit(commit); err != nil {
+		return err
+	}
+	if !reachedStop {
 		return fmt.Errorf("new history does not contain expected commit %s", shortHash(stop))
 	}
 	return nil
 }
 
 func (r *Repository) isAncestor(ancestor, descendant string) (bool, error) {
-	current := descendant
+	queue := []string{descendant}
 	seen := make(map[string]bool)
-	for current != "" {
+	for len(queue) != 0 {
+		current := queue[0]
+		queue = queue[1:]
+		if current == "" {
+			continue
+		}
 		if current == ancestor {
 			return true, nil
 		}
 		if seen[current] {
-			return false, errors.New("snapshot parent cycle")
+			continue
 		}
 		seen[current] = true
 		manifest, err := r.loadManifest(current)
 		if err != nil {
 			return false, err
 		}
-		current = manifest.Parent
+		queue = append(queue, manifestParents(manifest)...)
 	}
 	return false, nil
 }

@@ -217,7 +217,8 @@ available only through the native MIT protocol.
 ## Limits in v1
 
 - One repository per server process.
-- Linear first-parent history; merge transfer is not yet implemented.
+- Merge commits are transferred as DAGs; octopus merge creation is not yet
+  implemented.
 - Basic Bearer authentication; user/role authorization belongs in a reverse
   proxy for now.
 - No server-side object encryption.

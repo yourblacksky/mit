@@ -5,13 +5,14 @@ import "time"
 const formatVersion = 1
 
 type Manifest struct {
-	Version     int       `json:"version"`
-	ID          string    `json:"id"`
-	Parent      string    `json:"parent,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	Message     string    `json:"message,omitempty"`
-	LogicalSize int64     `json:"logical_size"`
-	Files       []File    `json:"files"`
+	Version      int       `json:"version"`
+	ID           string    `json:"id"`
+	Parent       string    `json:"parent,omitempty"`
+	MergeParents []string  `json:"merge_parents,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	Message      string    `json:"message,omitempty"`
+	LogicalSize  int64     `json:"logical_size"`
+	Files        []File    `json:"files"`
 }
 
 type File struct {

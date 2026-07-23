@@ -168,18 +168,9 @@ func (r *Repository) Push(ctx context.Context, remoteName, branch string, force 
 		}
 	}
 
-	var manifests []Manifest
-	current := localID
-	for current != "" && current != remoteID {
-		manifest, err := r.loadManifest(current)
-		if err != nil {
-			return result, err
-		}
-		manifests = append(manifests, manifest)
-		current = manifest.Parent
-	}
-	if remoteID != "" && current != remoteID && !force {
-		return result, errors.New("remote history is not available locally; pull first")
+	manifests, err := r.manifestsForPush(localID, remoteID)
+	if err != nil {
+		return result, err
 	}
 	objectSet := make(map[string]struct{})
 	for _, manifest := range manifests {
@@ -210,12 +201,12 @@ func (r *Repository) Push(ctx context.Context, remoteName, branch string, force 
 	}
 	result.ObjectsTransferred = len(missing)
 	result.ObjectBytes = bytesSent
-	for i := len(manifests) - 1; i >= 0; i-- {
-		raw, err := os.ReadFile(r.snapshotPath(manifests[i].ID))
+	for _, manifest := range manifests {
+		raw, err := os.ReadFile(r.snapshotPath(manifest.ID))
 		if err != nil {
 			return result, err
 		}
-		if err := client.PutSnapshot(ctx, manifests[i].ID, raw); err != nil {
+		if err := client.PutSnapshot(ctx, manifest.ID, raw); err != nil {
 			return result, err
 		}
 		result.Snapshots++
@@ -272,8 +263,15 @@ func (r *Repository) Pull(ctx context.Context, remoteName, branch string) (Trans
 		}
 	}()
 	var fetched []Manifest
-	current := remoteID
-	for current != "" {
+	queue := []string{remoteID}
+	seenSnapshots := make(map[string]bool)
+	for len(queue) != 0 {
+		current := queue[0]
+		queue = queue[1:]
+		if current == "" || seenSnapshots[current] {
+			continue
+		}
+		seenSnapshots[current] = true
 		if _, err := os.Stat(r.snapshotPath(current)); errors.Is(err, fs.ErrNotExist) {
 			raw, err := client.GetSnapshot(ctx, current)
 			if err != nil {
@@ -294,7 +292,7 @@ func (r *Repository) Pull(ctx context.Context, remoteName, branch string) (Trans
 			return result, err
 		}
 		fetched = append(fetched, manifest)
-		current = manifest.Parent
+		queue = append(queue, manifestParents(manifest)...)
 	}
 	objectSet := make(map[string]struct{})
 	for _, manifest := range fetched {
@@ -359,6 +357,40 @@ func (r *Repository) Pull(ctx context.Context, remoteName, branch string) (Trans
 		return result, err
 	}
 	return result, nil
+}
+
+func (r *Repository) manifestsForPush(localID, stopID string) ([]Manifest, error) {
+	var ordered []Manifest
+	state := make(map[string]uint8)
+	var visit func(string) error
+	visit = func(id string) error {
+		if id == "" || id == stopID {
+			return nil
+		}
+		if state[id] == 1 {
+			return errors.New("snapshot parent cycle")
+		}
+		if state[id] == 2 {
+			return nil
+		}
+		state[id] = 1
+		manifest, err := r.loadManifest(id)
+		if err != nil {
+			return err
+		}
+		for _, parent := range manifestParents(manifest) {
+			if err := visit(parent); err != nil {
+				return err
+			}
+		}
+		state[id] = 2
+		ordered = append(ordered, manifest)
+		return nil
+	}
+	if err := visit(localID); err != nil {
+		return nil, err
+	}
+	return ordered, nil
 }
 
 func Clone(ctx context.Context, remoteURL, directory string) (*Repository, TransferResult, error) {
