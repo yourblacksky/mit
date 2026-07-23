@@ -6,8 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/hj/mit/internal/repo"
 )
@@ -33,6 +37,28 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return nil
 	case "version", "--version":
 		fmt.Fprintf(stdout, "mit version %s\n", version)
+		return nil
+	case "clone":
+		fs := flag.NewFlagSet("clone", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 || fs.NArg() > 2 {
+			return errors.New("usage: mit clone <url> [<directory>]")
+		}
+		directory := ""
+		if fs.NArg() == 2 {
+			directory = fs.Arg(1)
+		}
+		r, result, err := repo.Clone(ctx, fs.Arg(0), directory)
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		fmt.Fprintf(stdout, "Cloned %s at %s (%d objects, %s)\n",
+			result.Branch, shortID(result.Commit), result.ObjectsTransferred,
+			repo.FormatBytes(result.ObjectBytes))
 		return nil
 	case "init":
 		fs := flag.NewFlagSet("init", flag.ContinueOnError)
@@ -231,6 +257,140 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			fmt.Fprintln(stdout, tag)
 		}
 		return nil
+	case "remote":
+		fs := flag.NewFlagSet("remote", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		verbose := fs.Bool("v", false, "show remote URLs")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		r, err := repo.Open(".")
+		if err != nil {
+			return err
+		}
+		switch {
+		case fs.NArg() == 0:
+			remotes, err := r.Remotes()
+			if err != nil {
+				return err
+			}
+			for _, remote := range remotes {
+				if *verbose {
+					fmt.Fprintf(stdout, "%s\t%s (fetch)\n%s\t%s (push)\n",
+						remote.Name, remote.URL, remote.Name, remote.URL)
+				} else {
+					fmt.Fprintln(stdout, remote.Name)
+				}
+			}
+			return nil
+		case fs.Arg(0) == "add" && fs.NArg() == 3:
+			return r.AddRemote(fs.Arg(1), fs.Arg(2))
+		case (fs.Arg(0) == "remove" || fs.Arg(0) == "rm") && fs.NArg() == 2:
+			return r.RemoveRemote(fs.Arg(1))
+		case fs.Arg(0) == "get-url" && fs.NArg() == 2:
+			remoteURL, err := r.RemoteURL(fs.Arg(1))
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(stdout, remoteURL)
+			return nil
+		default:
+			return errors.New("usage: mit remote [-v] | add <name> <url> | remove <name> | get-url <name>")
+		}
+	case "push":
+		fs := flag.NewFlagSet("push", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		force := fs.Bool("force", false, "force a non-fast-forward update")
+		forceShort := fs.Bool("f", false, "force a non-fast-forward update")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() > 2 {
+			return errors.New("usage: mit push [--force] [<remote> [<branch>]]")
+		}
+		remote, branch := "origin", ""
+		if fs.NArg() >= 1 {
+			remote = fs.Arg(0)
+		}
+		if fs.NArg() == 2 {
+			branch = fs.Arg(1)
+		}
+		r, err := repo.Open(".")
+		if err != nil {
+			return err
+		}
+		result, err := r.Push(ctx, remote, branch, *force || *forceShort)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "To %s\n   %s -> %s (%d objects, %s; %d snapshots)\n",
+			remote, shortID(result.Commit), result.Branch, result.ObjectsTransferred,
+			repo.FormatBytes(result.ObjectBytes), result.Snapshots)
+		return nil
+	case "pull":
+		fs := flag.NewFlagSet("pull", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() > 2 {
+			return errors.New("usage: mit pull [<remote> [<branch>]]")
+		}
+		remote, branch := "origin", ""
+		if fs.NArg() >= 1 {
+			remote = fs.Arg(0)
+		}
+		if fs.NArg() == 2 {
+			branch = fs.Arg(1)
+		}
+		r, err := repo.Open(".")
+		if err != nil {
+			return err
+		}
+		result, err := r.Pull(ctx, remote, branch)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "From %s\n   %s -> %s (%d objects, %s; %d snapshots)\n",
+			remote, shortID(result.Commit), result.Branch, result.ObjectsTransferred,
+			repo.FormatBytes(result.ObjectBytes), result.Snapshots)
+		return nil
+	case "serve":
+		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		listen := fs.String("listen", "127.0.0.1:8080", "listen address")
+		token := fs.String("token", os.Getenv("MIT_TOKEN"), "Bearer token")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New("usage: mit serve [--listen address] [--token token]")
+		}
+		r, err := repo.Open(".")
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		server := &http.Server{
+			Addr:              *listen,
+			Handler:           r.HTTPHandler(repo.ServerOptions{Token: *token}),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       2 * time.Minute,
+		}
+		serverCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		go func() {
+			<-serverCtx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = server.Shutdown(shutdownCtx)
+		}()
+		fmt.Fprintf(stdout, "MIT server listening on %s\n", *listen)
+		err = server.ListenAndServe()
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
 	case "diff":
 		fs := flag.NewFlagSet("diff", flag.ContinueOnError)
 		fs.SetOutput(stderr)
@@ -430,6 +590,7 @@ func printUsage(w io.Writer) {
 
 These are common mit commands used in the same way as git:
   init [directory]             Create an empty mit repository
+  clone <url> [directory]      Clone a repository into a new directory
   add [-A] <pathspec>...       Add file contents to the index
   status                       Show working tree status
   commit -m <message>          Record changes to the repository
@@ -439,6 +600,10 @@ These are common mit commands used in the same way as git:
   diff                         Show changes between trees
   reset                        Reset HEAD, index, or working tree
   checkout [-f] <branch|commit> Switch branches or restore working tree files
+  remote                       Manage remote repositories
+  push                         Update remote refs and transfer missing blocks
+  pull                         Fetch blocks and fast-forward the working tree
+  serve                        Serve MIT and Git LFS HTTP protocols
   count-objects [-v]           Count stored objects and their disk usage
   fsck                         Verify repository connectivity and validity
   gc [--dry-run]               Cleanup unnecessary files and optimize repository

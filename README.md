@@ -21,6 +21,9 @@
 - `.mitignore` 忽略规则，已跟踪文件不受忽略规则影响
 - pack 文件与二进制扇出索引，显著减少大仓库的 inode 和文件打开开销
 - 安全 GC，只删除未被任何快照和暂存区引用的对象，并重写紧凑 pack
+- MIT HTTP 块协议：批量查询 SHA-256，只传远端缺失的 CDC 块
+- Git 风格 `remote/push/pull/clone`，支持断点续传和 fast-forward 保护
+- Git LFS Batch API 兼容层，LFS 文件在服务端继续使用 CDC + Zstd 存储
 - 完整恢复、原子元数据写入、路径穿越防护
 - 对所有被引用对象做解压、长度和 SHA-256 完整性校验
 
@@ -83,10 +86,26 @@ mit gc
 mit repack
 ```
 
+远端协作：
+
+```bash
+# 服务端：在一个已初始化的 MIT 仓库中运行
+MIT_TOKEN=replace-with-a-secret mit serve --listen 127.0.0.1:8080
+
+# 客户端
+mit remote add origin https://mit.example.com
+MIT_TOKEN=replace-with-a-secret mit push origin main
+
+mit clone https://mit.example.com project-assets
+cd project-assets
+MIT_TOKEN=replace-with-a-secret mit pull
+```
+
 当前支持的 Git 同名命令为：
 
 ```text
 mit init [directory]
+mit clone <url> [directory]
 mit add [-A|--all] <pathspec>...
 mit status
 mit commit -m <message>
@@ -98,6 +117,12 @@ mit tag -d <tag>
 mit diff [--cached|--stat|--name-status] [<commit> [<commit>]]
 mit reset [--soft|--mixed|--hard] [<commit>]
 mit checkout [-f|--force] <commit>
+mit remote [-v]
+mit remote add <name> <url>
+mit remote remove <name>
+mit push [--force] [<remote> [<branch>]]
+mit pull [<remote> [<branch>]]
+mit serve [--listen <address>] [--token <token>]
 mit count-objects [-v]
 mit fsck
 mit gc [--dry-run]
@@ -196,6 +221,96 @@ reset 的行为与 Git 一致：
 下次 `repack` 或 `gc` 再合并。pack 创建完成并同步到磁盘后才删除旧存储，中途失败
 不会破坏已有 pack。
 
+## MIT HTTP 块传输协议
+
+`mit serve` 为当前仓库提供版本为 1 的 HTTP API。协议传输的是 MIT 原始对象记录，
+对象本身已经经过内容定义分块、SHA-256 寻址和按需 Zstd 压缩。
+
+完整 wire format、CAS 规则和恢复流程见
+[docs/protocol-v1.md](docs/protocol-v1.md)。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `GET` | `/mit/v1/info` | 协议版本、默认分支和 HEAD |
+| `POST` | `/mit/v1/objects/batch` | 批量查询远端缺失对象 |
+| `PUT/GET` | `/mit/v1/objects/{sha256}` | 上传或下载单个 CDC 块 |
+| `PUT/GET` | `/mit/v1/snapshots/{id}` | 上传或下载快照清单 |
+| `PUT/GET` | `/mit/v1/refs/heads/{branch}` | CAS 更新或读取分支 |
+
+push 流程：
+
+1. 读取远端分支 ID，验证本地提交是 fast-forward。
+2. 收集新提交引用的块 ID，并按每批 50,000 个查询远端。
+3. 使用 4 个并发请求，只上传 `missing` 集合。
+4. 上传快照清单。
+5. 使用旧 ID + 新 ID 原子更新远端引用，避免并发覆盖。
+
+pull/clone 反向执行同一流程。下载中断后，已落盘的对象和快照保持有效；再次执行会
+重新扫描快照引用并只下载仍然缺失的块。`pull` 只接受 fast-forward，也会拒绝覆盖
+暂存、未暂存或冲突的未跟踪文件。
+
+服务端在更新分支前会重新检查：
+
+- 提交父链完整且无环；
+- 清单中的路径安全；
+- 所有块 ID、尺寸和文件总尺寸有效；
+- 引用的每个对象已经存在；
+- 非 `--force` 更新确实是 fast-forward。
+
+### 鉴权与部署
+
+设置 `MIT_TOKEN` 或传入 `mit serve --token` 后，两个协议都要求：
+
+```http
+Authorization: Bearer <token>
+```
+
+客户端默认读取 `MIT_TOKEN`。生产环境应把服务放在 HTTPS 反向代理后，并在代理层
+配置请求大小、限速、审计和更完整的用户权限；不要通过明文 HTTP 发送 token。
+
+当前一个 `mit serve` 进程服务一个仓库。多仓库路由可以在反向代理或后续仓库服务层
+实现。
+
+## Git LFS 兼容层
+
+同一个 HTTP 服务实现 Git LFS basic transfer 的 Batch API：
+
+```text
+POST    /info/lfs/objects/batch
+PUT/GET /info/lfs/objects/{oid}
+POST    /info/lfs/objects/{oid}/verify
+```
+
+将普通 Git 仓库指向 MIT LFS 服务：
+
+```bash
+git lfs install
+git lfs track "*.glb" "*.psd" "*.flac"
+git config lfs.url https://mit.example.com/info/lfs
+
+# 使用 Bearer token 时
+git config http.https://mit.example.com/.extraheader \
+  "Authorization: Bearer replace-with-a-secret"
+
+git add .gitattributes model.glb
+git commit -m "add model"
+git push
+```
+
+LFS `oid` 是完整文件的 SHA-256。上传时服务端流式校验完整文件，然后进行 CDC
+分块并复用现有块；下载时再按块拼装。LFS 记录也会进入 `fsck/repack/gc` 的可达性
+计算，不会被误删。
+
+需要明确区分两种增量：
+
+| 入口 | 服务端存储增量 | 网络增量 |
+|---|---:|---:|
+| `mit push/pull/clone` | 是 | 是，只传缺失 CDC 块 |
+| 标准 `git-lfs` | 是 | 否，LFS basic transfer 上传完整文件 |
+
+因此，大二进制高频版本迭代优先使用 MIT 原生协议；Git LFS 层用于兼容现有
+GitHub/GitLab/Gitee 工作流和 Git 工具链。
+
 `.mit/` 是仓库存储目录：
 
 ```text
@@ -211,9 +326,9 @@ reset 的行为与 Git 一致：
 
 ## 设计取舍
 
-目前只处理普通文件，tag 也是轻量 tag。符号链接、空目录、merge/rebase、远端对象
-存储会在后续版本补齐。checkout 暂不支持历史树中“同一路径从普通文件变成目录”
-这类结构转换。
+目前只处理普通文件，tag 也是轻量 tag。符号链接、空目录、merge/rebase、多仓库
+服务端、S3 后端会在后续版本补齐。checkout 暂不支持历史树中“同一路径从普通文件
+变成目录”这类结构转换。
 
 后续对接 GitHub、GitLab 或 Gitee 时，推荐在这个存储内核之上实现 Git LFS Batch
 API。Git 仓库存文本指针，`mit` 存真实内容和 CDC 块；无需伪造 Git wire protocol。

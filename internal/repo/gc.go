@@ -77,6 +77,15 @@ func (r *Repository) reachableObjects() (map[string]struct{}, error) {
 			reachable[chunk.ID] = struct{}{}
 		}
 	}
+	records, err := r.lfsRecords()
+	if err != nil {
+		return nil, err
+	}
+	for _, record := range records {
+		for _, chunk := range record.Chunks {
+			reachable[chunk.ID] = struct{}{}
+		}
+	}
 	return reachable, nil
 }
 

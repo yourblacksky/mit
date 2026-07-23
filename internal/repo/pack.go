@@ -226,9 +226,12 @@ func (r *Repository) repackLocked(ctx context.Context, reachable map[string]stru
 			packTemp.Close()
 			return result, fmt.Errorf("read reachable object %s: %w", id, err)
 		}
-		if _, err := decodeObject(id, raw, r.decoder); err != nil {
+		r.codecMu.Lock()
+		_, decodeErr := decodeObject(id, raw, r.decoder)
+		r.codecMu.Unlock()
+		if decodeErr != nil {
 			packTemp.Close()
-			return result, err
+			return result, decodeErr
 		}
 		if _, err := writer.Write(raw); err != nil {
 			packTemp.Close()

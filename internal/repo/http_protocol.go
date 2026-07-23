@@ -1,0 +1,458 @@
+package repo
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const ProtocolVersion = 1
+
+type ServerOptions struct {
+	Token string
+}
+
+type protocolInfo struct {
+	Version       int    `json:"version"`
+	DefaultBranch string `json:"default_branch"`
+	Head          string `json:"head,omitempty"`
+}
+
+type objectBatchRequest struct {
+	Objects []string `json:"objects"`
+}
+
+type objectBatchResponse struct {
+	Missing []string `json:"missing"`
+}
+
+type refUpdateRequest struct {
+	Old   string `json:"old,omitempty"`
+	New   string `json:"new"`
+	Force bool   `json:"force,omitempty"`
+}
+
+type refResponse struct {
+	ID string `json:"id"`
+}
+
+// HTTPHandler serves both the native incremental protocol and the Git LFS
+// compatibility API for one repository.
+func (r *Repository) HTTPHandler(options ServerOptions) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mit/v1/info", r.handleProtocolInfo)
+	mux.HandleFunc("/mit/v1/objects/batch", r.handleObjectBatch)
+	mux.HandleFunc("/mit/v1/objects/", r.handleProtocolObject)
+	mux.HandleFunc("/mit/v1/snapshots/", r.handleProtocolSnapshot)
+	mux.HandleFunc("/mit/v1/refs/heads/", r.handleProtocolRef)
+	r.registerLFSHandlers(mux)
+	if options.Token == "" {
+		return mux
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		const prefix = "Bearer "
+		auth := request.Header.Get("Authorization")
+		if !strings.HasPrefix(auth, prefix) ||
+			subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, prefix)), []byte(options.Token)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="mit"`)
+			writeHTTPError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		mux.ServeHTTP(w, request)
+	})
+}
+
+func (r *Repository) handleProtocolInfo(w http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	head, _ := r.Head()
+	branch := head.Branch
+	if branch == "" {
+		branch = "main"
+	}
+	writeJSON(w, http.StatusOK, protocolInfo{
+		Version: ProtocolVersion, DefaultBranch: branch, Head: head.ID,
+	})
+}
+
+func (r *Repository) handleObjectBatch(w http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	var input objectBatchRequest
+	if err := decodeJSONBody(w, request, &input, 8<<20); err != nil {
+		return
+	}
+	if len(input.Objects) > 100000 {
+		writeHTTPError(w, http.StatusBadRequest, "too many objects in one batch")
+		return
+	}
+	response := objectBatchResponse{}
+	for _, id := range input.Objects {
+		if !validHash(id) {
+			writeHTTPError(w, http.StatusBadRequest, "invalid object id")
+			return
+		}
+		if !r.hasObject(id) {
+			response.Missing = append(response.Missing, id)
+		}
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (r *Repository) handleProtocolObject(w http.ResponseWriter, request *http.Request) {
+	id := strings.TrimPrefix(request.URL.Path, "/mit/v1/objects/")
+	if !validHash(id) {
+		writeHTTPError(w, http.StatusBadRequest, "invalid object id")
+		return
+	}
+	switch request.Method {
+	case http.MethodGet:
+		raw, err := r.rawObject(id)
+		if errors.Is(err, fs.ErrNotExist) {
+			writeHTTPError(w, http.StatusNotFound, "object not found")
+			return
+		}
+		if err != nil {
+			writeHTTPError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.mit.object")
+		w.Header().Set("ETag", `"`+id+`"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	case http.MethodPut:
+		raw, err := io.ReadAll(http.MaxBytesReader(w, request.Body, 4<<20))
+		if err != nil {
+			writeHTTPError(w, http.StatusRequestEntityTooLarge, "object is too large")
+			return
+		}
+		r.writeMu.Lock()
+		defer r.writeMu.Unlock()
+		lock, err := r.lock("http object upload")
+		if err != nil {
+			writeHTTPError(w, http.StatusConflict, err.Error())
+			return
+		}
+		defer lock.Release()
+		created, err := r.storeRawObject(id, raw)
+		if err != nil {
+			writeHTTPError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		if created {
+			w.WriteHeader(http.StatusCreated)
+		} else {
+			w.WriteHeader(http.StatusNoContent)
+		}
+	default:
+		methodNotAllowed(w, http.MethodGet+", "+http.MethodPut)
+	}
+}
+
+func (r *Repository) handleProtocolSnapshot(w http.ResponseWriter, request *http.Request) {
+	id := strings.TrimPrefix(request.URL.Path, "/mit/v1/snapshots/")
+	if !validHash(id) {
+		writeHTTPError(w, http.StatusBadRequest, "invalid snapshot id")
+		return
+	}
+	switch request.Method {
+	case http.MethodGet:
+		raw, err := os.ReadFile(r.snapshotPath(id))
+		if errors.Is(err, fs.ErrNotExist) {
+			writeHTTPError(w, http.StatusNotFound, "snapshot not found")
+			return
+		}
+		if err != nil {
+			writeHTTPError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.mit.snapshot+json")
+		_, _ = w.Write(raw)
+	case http.MethodPut:
+		raw, err := io.ReadAll(http.MaxBytesReader(w, request.Body, 64<<20))
+		if err != nil {
+			writeHTTPError(w, http.StatusRequestEntityTooLarge, "snapshot is too large")
+			return
+		}
+		r.writeMu.Lock()
+		defer r.writeMu.Unlock()
+		lock, err := r.lock("http snapshot upload")
+		if err != nil {
+			writeHTTPError(w, http.StatusConflict, err.Error())
+			return
+		}
+		defer lock.Release()
+		created, err := r.storeSnapshot(id, raw)
+		if err != nil {
+			writeHTTPError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		if created {
+			w.WriteHeader(http.StatusCreated)
+		} else {
+			w.WriteHeader(http.StatusNoContent)
+		}
+	default:
+		methodNotAllowed(w, http.MethodGet+", "+http.MethodPut)
+	}
+}
+
+func (r *Repository) handleProtocolRef(w http.ResponseWriter, request *http.Request) {
+	name, err := url.PathUnescape(strings.TrimPrefix(request.URL.Path, "/mit/v1/refs/heads/"))
+	if err != nil || validateRefName(name) != nil {
+		writeHTTPError(w, http.StatusBadRequest, "invalid branch name")
+		return
+	}
+	switch request.Method {
+	case http.MethodGet:
+		id, err := r.readRef("heads", name)
+		if errors.Is(err, fs.ErrNotExist) {
+			writeHTTPError(w, http.StatusNotFound, "branch not found")
+			return
+		}
+		if err != nil {
+			writeHTTPError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, refResponse{ID: id})
+	case http.MethodPut:
+		var update refUpdateRequest
+		if err := decodeJSONBody(w, request, &update, 1<<20); err != nil {
+			return
+		}
+		if !validHash(update.New) || (update.Old != "" && !validHash(update.Old)) {
+			writeHTTPError(w, http.StatusBadRequest, "invalid commit id")
+			return
+		}
+		if err := r.updateRemoteRef(name, update); err != nil {
+			writeHTTPError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, refResponse{ID: update.New})
+	default:
+		methodNotAllowed(w, http.MethodGet+", "+http.MethodPut)
+	}
+}
+
+func (r *Repository) hasObject(id string) bool {
+	if _, ok := r.packIndex[id]; ok {
+		return true
+	}
+	_, err := os.Stat(r.objectPath(id))
+	return err == nil
+}
+
+func (r *Repository) storeRawObject(id string, raw []byte) (bool, error) {
+	if !validHash(id) {
+		return false, errors.New("invalid object id")
+	}
+	r.codecMu.Lock()
+	_, err := decodeObject(id, raw, r.decoder)
+	r.codecMu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	if r.hasObject(id) {
+		return false, nil
+	}
+	path := r.objectPath(id)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return false, err
+	}
+	if err := atomicWrite(path, raw, 0o444); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func (r *Repository) storeSnapshot(id string, raw []byte) (bool, error) {
+	var manifest Manifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return false, err
+	}
+	if manifest.Version != formatVersion || manifest.ID != id || manifestID(manifest) != id {
+		return false, errors.New("snapshot checksum or format is invalid")
+	}
+	for _, file := range manifest.Files {
+		if _, err := safeJoin(r.Root, file.Path); err != nil {
+			return false, err
+		}
+		var size int64
+		for _, chunk := range file.Chunks {
+			if !validHash(chunk.ID) || chunk.Size < 0 {
+				return false, fmt.Errorf("invalid chunk in %s", file.Path)
+			}
+			size += int64(chunk.Size)
+		}
+		if size != file.Size {
+			return false, fmt.Errorf("file size mismatch in %s", file.Path)
+		}
+	}
+	path := r.snapshotPath(id)
+	if _, err := os.Stat(path); err == nil {
+		return false, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	if err := atomicWrite(path, append([]byte(nil), raw...), 0o444); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func (r *Repository) updateRemoteRef(name string, update refUpdateRequest) error {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	lock, err := r.lock("http ref update")
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	if _, err := r.loadManifest(update.New); err != nil {
+		return fmt.Errorf("new commit is unavailable: %w", err)
+	}
+	current, err := r.readRef("heads", name)
+	if errors.Is(err, fs.ErrNotExist) {
+		current = ""
+	} else if err != nil {
+		return err
+	}
+	if !update.Force && current != update.Old {
+		return fmt.Errorf("reference changed: expected %s, found %s", shortHash(update.Old), shortHash(current))
+	}
+	if !update.Force && current != "" {
+		ancestor, err := r.isAncestor(current, update.New)
+		if err != nil {
+			return err
+		}
+		if !ancestor {
+			return errors.New("non-fast-forward update rejected")
+		}
+	}
+	validationStop := current
+	if update.Force {
+		validationStop = ""
+	}
+	if err := r.validateCommitClosure(update.New, validationStop); err != nil {
+		return err
+	}
+	path := filepath.Join(r.MetaDir, "refs", "heads", filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return atomicReplace(path, []byte(update.New+"\n"), 0o644)
+}
+
+func (r *Repository) validateCommitClosure(commit, stop string) error {
+	seen := make(map[string]bool)
+	for commit != "" && commit != stop {
+		if seen[commit] {
+			return errors.New("snapshot parent cycle")
+		}
+		seen[commit] = true
+		manifest, err := r.loadManifest(commit)
+		if err != nil {
+			return fmt.Errorf("missing snapshot %s: %w", commit, err)
+		}
+		for _, file := range manifest.Files {
+			if _, err := safeJoin(r.Root, file.Path); err != nil {
+				return err
+			}
+			var size int64
+			for _, chunk := range file.Chunks {
+				if !validHash(chunk.ID) || chunk.Size < 0 {
+					return fmt.Errorf("invalid chunk in %s", file.Path)
+				}
+				size += int64(chunk.Size)
+				if !r.hasObject(chunk.ID) {
+					return fmt.Errorf("object %s referenced by %s is missing", chunk.ID, file.Path)
+				}
+			}
+			if size != file.Size {
+				return fmt.Errorf("file size mismatch in %s", file.Path)
+			}
+		}
+		commit = manifest.Parent
+	}
+	if stop != "" && commit != stop {
+		return fmt.Errorf("new history does not contain expected commit %s", shortHash(stop))
+	}
+	return nil
+}
+
+func (r *Repository) isAncestor(ancestor, descendant string) (bool, error) {
+	current := descendant
+	seen := make(map[string]bool)
+	for current != "" {
+		if current == ancestor {
+			return true, nil
+		}
+		if seen[current] {
+			return false, errors.New("snapshot parent cycle")
+		}
+		seen[current] = true
+		manifest, err := r.loadManifest(current)
+		if err != nil {
+			return false, err
+		}
+		current = manifest.Parent
+	}
+	return false, nil
+}
+
+func methodNotAllowed(w http.ResponseWriter, allow string) {
+	w.Header().Set("Allow", allow)
+	writeHTTPError(w, http.StatusMethodNotAllowed, "method not allowed")
+}
+
+func decodeJSONBody(w http.ResponseWriter, request *http.Request, target any, limit int64) error {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, request.Body, limit))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		writeHTTPError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return err
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", "application/json")
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeHTTPError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]any{
+		"message": message, "status": status,
+	})
+}
+
+func shortHash(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	if id == "" {
+		return "(none)"
+	}
+	return id
+}

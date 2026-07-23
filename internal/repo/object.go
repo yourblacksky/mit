@@ -38,7 +38,9 @@ func (r *Repository) putObject(data []byte, compress bool) (id string, created b
 	codec := codecRaw
 	payload := data
 	if compress && len(data) >= 256 {
+		r.codecMu.Lock()
 		encoded := r.encoder.EncodeAll(data, nil)
+		r.codecMu.Unlock()
 		if len(encoded)+headerLen < len(data)+headerLen {
 			codec = codecZstd
 			payload = encoded
@@ -74,7 +76,10 @@ func (r *Repository) getObject(id string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read object %s: %w", id, err)
 	}
-	return decodeObject(id, raw, r.decoder)
+	r.codecMu.Lock()
+	data, err := decodeObject(id, raw, r.decoder)
+	r.codecMu.Unlock()
+	return data, err
 }
 
 func decodeObject(id string, raw []byte, decoder *zstd.Decoder) ([]byte, error) {

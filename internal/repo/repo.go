@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hj/mit/internal/chunker"
@@ -35,6 +36,8 @@ type Repository struct {
 	MetaDir   string
 	encoder   *zstd.Encoder
 	decoder   *zstd.Decoder
+	codecMu   sync.Mutex
+	writeMu   sync.Mutex
 	packIndex map[string]packEntry
 	packFiles map[string]*os.File
 }
@@ -434,6 +437,15 @@ func (r *Repository) Verify(ctx context.Context) (VerifyResult, error) {
 		}
 		if total != file.Size {
 			return result, fmt.Errorf("file size mismatch in index: %s", file.Path)
+		}
+	}
+	records, err := r.lfsRecords()
+	if err != nil {
+		return result, err
+	}
+	for _, record := range records {
+		for _, chunk := range record.Chunks {
+			referenced[chunk.ID] = struct{}{}
 		}
 	}
 	inventory, err := r.objectInventory()
