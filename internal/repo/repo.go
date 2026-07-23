@@ -31,15 +31,20 @@ var alreadyCompressed = map[string]bool{
 }
 
 type Repository struct {
-	Root      string
-	MetaDir   string
-	hashAlgo  string
-	encoder   *zstd.Encoder
-	decoder   *zstd.Decoder
-	codecMu   sync.Mutex
-	writeMu   sync.Mutex
-	packIndex map[string]packEntry
-	packFiles map[string]*os.File
+	Root        string
+	MetaDir     string
+	hashAlgo    string
+	encoder     *zstd.Encoder
+	decoder     *zstd.Decoder
+	codecMu     sync.Mutex
+	writeMu     sync.Mutex
+	metaMu      sync.Mutex
+	metaWriteMu sync.Mutex
+	metaLoaded  bool
+	blobIDs     map[string]struct{}
+	treeIDs     map[string]struct{}
+	packIndex   map[string]packEntry
+	packFiles   map[string]*os.File
 }
 
 func Init(dir string) (*Repository, error) {

@@ -86,14 +86,233 @@ func (r *Repository) treePath(id string) string {
 	return filepath.Join(r.MetaDir, "trees", id[:2], id[2:]+".json")
 }
 
-// writeBlob stores a blob object and returns its ID. Existing IDs are kept.
-func (r *Repository) writeBlob(blob Blob) (string, error) {
-	id := r.blobID(blob)
+type metaObject struct {
+	id   string
+	path string
+	raw  []byte
+	kind string
+}
+
+type metaBatch struct {
+	repo    *Repository
+	objects map[string]metaObject
+}
+
+type metaIndexFile struct {
+	Version int      `json:"version"`
+	Blobs   []string `json:"blobs"`
+	Trees   []string `json:"trees"`
+}
+
+func (r *Repository) newMetaBatch() (*metaBatch, error) {
+	if err := r.loadMetaIndex(); err != nil {
+		return nil, err
+	}
+	return &metaBatch{repo: r, objects: make(map[string]metaObject)}, nil
+}
+
+func (r *Repository) loadMetaIndex() error {
+	r.metaMu.Lock()
+	defer r.metaMu.Unlock()
+	if r.metaLoaded {
+		return nil
+	}
+	r.blobIDs = make(map[string]struct{})
+	r.treeIDs = make(map[string]struct{})
+	indexPath := filepath.Join(r.MetaDir, "meta-index.json")
+	raw, err := os.ReadFile(indexPath)
+	if err == nil {
+		var index metaIndexFile
+		if json.Unmarshal(raw, &index) == nil && index.Version == 1 {
+			for _, id := range index.Blobs {
+				if validHash(id) {
+					r.blobIDs[id] = struct{}{}
+				}
+			}
+			for _, id := range index.Trees {
+				if validHash(id) {
+					r.treeIDs[id] = struct{}{}
+				}
+			}
+			r.metaLoaded = true
+			return nil
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for kind, ids := range map[string]map[string]struct{}{
+		"blobs": r.blobIDs,
+		"trees": r.treeIDs,
+	} {
+		root := filepath.Join(r.MetaDir, kind)
+		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			parts := strings.Split(filepath.ToSlash(rel), "/")
+			if len(parts) != 2 {
+				return nil
+			}
+			id := parts[0] + strings.TrimSuffix(parts[1], ".json")
+			if validHash(id) {
+				ids[id] = struct{}{}
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	r.metaLoaded = true
+	return nil
+}
+
+func (r *Repository) metaExists(kind, id string) bool {
+	if err := r.loadMetaIndex(); err != nil {
+		return false
+	}
+	r.metaMu.Lock()
+	defer r.metaMu.Unlock()
+	if kind == "blob" {
+		_, ok := r.blobIDs[id]
+		return ok
+	}
+	_, ok := r.treeIDs[id]
+	return ok
+}
+
+func (b *metaBatch) addBlob(blob Blob) (string, error) {
+	id := b.repo.blobID(blob)
+	if b.repo.metaExists("blob", id) {
+		return id, nil
+	}
 	raw, err := json.MarshalIndent(blob, "", "  ")
 	if err != nil {
 		return "", err
 	}
-	if err := r.storeMetaObject(r.blobPath(id), append(raw, '\n')); err != nil {
+	b.objects["blob:"+id] = metaObject{id: id, path: b.repo.blobPath(id), raw: append(raw, '\n'), kind: "blob"}
+	return id, nil
+}
+
+func (b *metaBatch) addTree(tree Tree) (string, error) {
+	id := b.repo.treeID(tree)
+	if b.repo.metaExists("tree", id) {
+		return id, nil
+	}
+	raw, err := json.MarshalIndent(tree, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	b.objects["tree:"+id] = metaObject{id: id, path: b.repo.treePath(id), raw: append(raw, '\n'), kind: "tree"}
+	return id, nil
+}
+
+func (b *metaBatch) flush() error {
+	if len(b.objects) == 0 {
+		return nil
+	}
+	b.repo.metaWriteMu.Lock()
+	defer b.repo.metaWriteMu.Unlock()
+	keys := make([]string, 0, len(b.objects))
+	for key := range b.objects {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	touched := make(map[string]struct{})
+	written := make([]metaObject, 0, len(keys))
+	for _, key := range keys {
+		object := b.objects[key]
+		dir := filepath.Dir(object.path)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		temp, err := os.CreateTemp(dir, ".mit-object-*")
+		if err != nil {
+			return err
+		}
+		tempPath := temp.Name()
+		ok := false
+		if _, err = temp.Write(object.raw); err == nil {
+			err = temp.Chmod(0o444)
+		}
+		if closeErr := temp.Close(); err == nil {
+			err = closeErr
+		}
+		if err == nil {
+			err = os.Link(tempPath, object.path)
+			if errors.Is(err, fs.ErrExist) {
+				err = nil
+			} else if err == nil {
+				ok = true
+			}
+		}
+		_ = os.Remove(tempPath)
+		if err != nil {
+			return err
+		}
+		if ok {
+			touched[dir] = struct{}{}
+			touched[filepath.Dir(dir)] = struct{}{}
+		}
+		written = append(written, object)
+	}
+	for dir := range touched {
+		handle, err := os.Open(dir)
+		if err != nil {
+			return err
+		}
+		err = handle.Sync()
+		closeErr := handle.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	b.repo.metaMu.Lock()
+	for _, object := range written {
+		if object.kind == "blob" {
+			b.repo.blobIDs[object.id] = struct{}{}
+		} else {
+			b.repo.treeIDs[object.id] = struct{}{}
+		}
+	}
+	index := metaIndexFile{Version: 1}
+	for id := range b.repo.blobIDs {
+		index.Blobs = append(index.Blobs, id)
+	}
+	for id := range b.repo.treeIDs {
+		index.Trees = append(index.Trees, id)
+	}
+	sort.Strings(index.Blobs)
+	sort.Strings(index.Trees)
+	b.repo.metaMu.Unlock()
+	raw, err := json.Marshal(index)
+	if err != nil {
+		return err
+	}
+	return atomicReplace(filepath.Join(b.repo.MetaDir, "meta-index.json"), append(raw, '\n'), 0o644)
+}
+
+// writeBlob stores a blob object and returns its ID. Existing IDs are kept.
+func (r *Repository) writeBlob(blob Blob) (string, error) {
+	batch, err := r.newMetaBatch()
+	if err != nil {
+		return "", err
+	}
+	id, err := batch.addBlob(blob)
+	if err != nil {
+		return "", err
+	}
+	if err := batch.flush(); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -102,30 +321,18 @@ func (r *Repository) writeBlob(blob Blob) (string, error) {
 // writeTree stores a tree object and returns its ID. Children must already be
 // stored (post-order construction).
 func (r *Repository) writeTree(tree Tree) (string, error) {
-	id := r.treeID(tree)
-	raw, err := json.MarshalIndent(tree, "", "  ")
+	batch, err := r.newMetaBatch()
 	if err != nil {
 		return "", err
 	}
-	if err := r.storeMetaObject(r.treePath(id), append(raw, '\n')); err != nil {
+	id, err := batch.addTree(tree)
+	if err != nil {
+		return "", err
+	}
+	if err := batch.flush(); err != nil {
 		return "", err
 	}
 	return id, nil
-}
-
-func (r *Repository) storeMetaObject(path string, raw []byte) error {
-	if _, err := os.Stat(path); err == nil {
-		return nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	if err := atomicWrite(path, raw, 0o444); err != nil && !errors.Is(err, fs.ErrExist) {
-		return err
-	}
-	return nil
 }
 
 // loadBlob reads and checksum-verifies a blob object.
@@ -170,13 +377,11 @@ func (r *Repository) loadTree(id string) (Tree, error) {
 }
 
 func (r *Repository) hasTree(id string) bool {
-	_, err := os.Stat(r.treePath(id))
-	return err == nil
+	return validHash(id) && r.metaExists("tree", id)
 }
 
 func (r *Repository) hasBlob(id string) bool {
-	_, err := os.Stat(r.blobPath(id))
-	return err == nil
+	return validHash(id) && r.metaExists("blob", id)
 }
 
 func validateTreeEntries(entries []TreeEntry) error {
@@ -229,7 +434,7 @@ func (b *treeBuilder) insert(file File) {
 
 // buildNode serializes one directory level. When store is true the blob and
 // tree objects are written; otherwise only IDs are computed.
-func (r *Repository) buildNode(node *treeBuilder, store bool) (string, error) {
+func (r *Repository) buildNode(node *treeBuilder, batch *metaBatch) (string, error) {
 	names := make([]string, 0, len(node.dirs)+len(node.files))
 	for name := range node.dirs {
 		names = append(names, name)
@@ -237,7 +442,7 @@ func (r *Repository) buildNode(node *treeBuilder, store bool) (string, error) {
 	entries := make([]TreeEntry, 0, len(node.dirs)+len(node.files))
 	sort.Strings(names)
 	for _, name := range names {
-		id, err := r.buildNode(node.dirs[name], store)
+		id, err := r.buildNode(node.dirs[name], batch)
 		if err != nil {
 			return "", err
 		}
@@ -247,8 +452,8 @@ func (r *Repository) buildNode(node *treeBuilder, store bool) (string, error) {
 	for _, file := range node.files {
 		blob := blobFromFile(file)
 		id := r.blobID(blob)
-		if store {
-			if _, err := r.writeBlob(blob); err != nil {
+		if batch != nil {
+			if _, err := batch.addBlob(blob); err != nil {
 				return "", err
 			}
 		}
@@ -257,8 +462,8 @@ func (r *Repository) buildNode(node *treeBuilder, store bool) (string, error) {
 	sort.Slice(fileEntries, func(i, j int) bool { return fileEntries[i].Name < fileEntries[j].Name })
 	entries = mergeSortedEntries(entries, fileEntries)
 	tree := Tree{Version: treeVersion, Entries: entries}
-	if store {
-		return r.writeTree(tree)
+	if batch != nil {
+		return batch.addTree(tree)
 	}
 	return r.treeID(tree), nil
 }
@@ -288,7 +493,124 @@ func (r *Repository) buildTree(files []File, store bool) (string, error) {
 	for _, file := range files {
 		root.insert(file)
 	}
-	return r.buildNode(root, store)
+	if !store {
+		return r.buildNode(root, nil)
+	}
+	batch, err := r.newMetaBatch()
+	if err != nil {
+		return "", err
+	}
+	id, err := r.buildNode(root, batch)
+	if err != nil {
+		return "", err
+	}
+	if err := batch.flush(); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+type treeChanges struct {
+	files map[string]*File
+	dirs  map[string]*treeChanges
+}
+
+func (n *treeChanges) insert(path string, file *File) {
+	parts := strings.Split(path, "/")
+	for _, part := range parts[:len(parts)-1] {
+		if n.dirs == nil {
+			n.dirs = make(map[string]*treeChanges)
+		}
+		child := n.dirs[part]
+		if child == nil {
+			child = &treeChanges{}
+			n.dirs[part] = child
+		}
+		n = child
+	}
+	if n.files == nil {
+		n.files = make(map[string]*File)
+	}
+	n.files[parts[len(parts)-1]] = file
+}
+
+// updateTree rewrites only blobs on changed paths and the trees above them.
+// Unaffected subtrees are retained by ID without being loaded or serialized.
+func (r *Repository) updateTree(rootID string, changed map[string]*File) (string, error) {
+	if len(changed) == 0 {
+		return rootID, nil
+	}
+	root := &treeChanges{}
+	for path, file := range changed {
+		root.insert(path, file)
+	}
+	batch, err := r.newMetaBatch()
+	if err != nil {
+		return "", err
+	}
+	id, _, err := r.updateTreeNode(rootID, root, batch)
+	if err != nil {
+		return "", err
+	}
+	if err := batch.flush(); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func (r *Repository) updateTreeNode(oldID string, changes *treeChanges, batch *metaBatch) (string, bool, error) {
+	entries := make(map[string]TreeEntry)
+	if oldID != "" {
+		tree, err := r.loadTree(oldID)
+		if err != nil {
+			return "", false, err
+		}
+		entries = tree.entryMap()
+	}
+
+	// A direct deletion must happen before child changes: this supports a blob
+	// being replaced by a directory with the same name.
+	for name, file := range changes.files {
+		if file == nil {
+			delete(entries, name)
+		}
+	}
+	for name, childChanges := range changes.dirs {
+		childID := ""
+		if old, ok := entries[name]; ok && old.Type == "tree" {
+			childID = old.ID
+		}
+		newID, empty, err := r.updateTreeNode(childID, childChanges, batch)
+		if err != nil {
+			return "", false, err
+		}
+		if empty {
+			delete(entries, name)
+		} else {
+			entries[name] = TreeEntry{Name: name, Type: "tree", ID: newID}
+		}
+	}
+	// A direct addition happens last: this supports a directory being replaced
+	// by a blob with the same name.
+	for name, file := range changes.files {
+		if file == nil {
+			continue
+		}
+		id, err := batch.addBlob(blobFromFile(*file))
+		if err != nil {
+			return "", false, err
+		}
+		entries[name] = TreeEntry{Name: name, Type: "blob", ID: id}
+	}
+
+	sorted := make([]TreeEntry, 0, len(entries))
+	for _, entry := range entries {
+		sorted = append(sorted, entry)
+	}
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+	tree := Tree{Version: treeVersion, Entries: sorted}
+	id, err := batch.addTree(tree)
+	return id, len(sorted) == 0, err
 }
 
 // manifestTreeID returns the root tree ID of a manifest, building and storing

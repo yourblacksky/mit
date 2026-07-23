@@ -64,14 +64,18 @@ func (r *Repository) checkout(ctx context.Context, revision string, force bool, 
 	if headMode != headAttach {
 		checkoutBranch = ""
 	}
-	return target, r.checkoutFiles(ctx, target.ID, targetFiles, target.LogicalSize, force, headMode, true, checkoutBranch)
+	targetTree, err := r.manifestTreeID(target)
+	if err != nil {
+		return Manifest{}, err
+	}
+	return target, r.checkoutFiles(ctx, target.ID, targetTree, targetFiles, target.LogicalSize, force, headMode, true, checkoutBranch)
 }
 
 // checkoutFiles is the checkout engine: it materializes targetFiles into the
 // working tree transactionally, optionally updates the index, and updates HEAD
 // according to headMode. Callers that apply a synthetic tree (stash apply) can
 // skip the index update so changes appear unstaged.
-func (r *Repository) checkoutFiles(ctx context.Context, targetID string, targetFiles []File, logicalSize int64, force bool, headMode checkoutHeadMode, updateIndex bool, checkoutBranch string) error {
+func (r *Repository) checkoutFiles(ctx context.Context, targetID, targetTree string, targetFiles []File, logicalSize int64, force bool, headMode checkoutHeadMode, updateIndex bool, checkoutBranch string) error {
 	lock, err := r.lock("checkout")
 	if err != nil {
 		return err
@@ -240,7 +244,7 @@ func (r *Repository) checkoutFiles(ctx context.Context, targetID string, targetF
 	}
 
 	if updateIndex {
-		index := indexFile{Version: formatVersion, LogicalSize: logicalSize, Files: append([]File(nil), targetFiles...)}
+		index := indexFile{Version: formatVersion, LogicalSize: logicalSize, Tree: targetTree, Files: append([]File(nil), targetFiles...)}
 		if err := r.saveIndex(index); err != nil {
 			return rollback(err)
 		}

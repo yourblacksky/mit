@@ -243,7 +243,7 @@ func (r *Repository) StashApply(ctx context.Context, position int) (StashEntry, 
 	}
 	// Apply the merged tree to the worktree only; the index stays at HEAD so
 	// the stashed changes show up as unstaged modifications.
-	if err := r.checkoutFiles(ctx, stash.ID, merged, logicalSize, false, headKeep, false, ""); err != nil {
+	if err := r.checkoutFiles(ctx, stash.ID, "", merged, logicalSize, false, headKeep, false, ""); err != nil {
 		return StashEntry{}, err
 	}
 	if len(outcome.textConflicts) != 0 {

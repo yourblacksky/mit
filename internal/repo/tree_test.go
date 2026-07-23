@@ -29,9 +29,23 @@ func TestMerkleTreeObjectsAndSubtreeReuse(t *testing.T) {
 	if _, err := r.Add(ctx, []string{root}); err != nil {
 		t.Fatal(err)
 	}
+	staged, err := r.loadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staged.Tree == "" || !r.hasTree(staged.Tree) {
+		t.Fatal("add did not persist the staged root tree")
+	}
+	objectsBeforeCommit := countTreeObjects(t, r)
 	first, err := r.CommitIndex("first")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if first.Manifest.Tree != staged.Tree {
+		t.Fatalf("commit rebuilt staged tree: got %s want %s", first.Manifest.Tree, staged.Tree)
+	}
+	if objectsAfterCommit := countTreeObjects(t, r); objectsAfterCommit != objectsBeforeCommit {
+		t.Fatalf("commit wrote tree/blob objects: before=%d after=%d", objectsBeforeCommit, objectsAfterCommit)
 	}
 	if first.Manifest.Version != manifestVersionTree || first.Manifest.Tree == "" {
 		t.Fatalf("expected a tree manifest, got %+v", first.Manifest)
@@ -57,13 +71,28 @@ func TestMerkleTreeObjectsAndSubtreeReuse(t *testing.T) {
 	}
 
 	// Edit one file in one directory; other subtrees must keep their hashes.
+	objectsBeforeAdd := countTreeObjects(t, r)
 	writeFile(t, filepath.Join(root, "models", "a.bin"), []byte("model a v2 changed"))
 	if _, err := r.Add(ctx, []string{filepath.Join(root, "models", "a.bin")}); err != nil {
 		t.Fatal(err)
 	}
+	if added := countTreeObjects(t, r) - objectsBeforeAdd; added != 3 {
+		t.Fatalf("single nested edit wrote %d objects, want blob + changed subtree + root (3)", added)
+	}
+	staged, err = r.loadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staged.Tree == first.Manifest.Tree {
+		t.Fatal("changed add kept the old root tree")
+	}
+	objectsBeforeCommit = countTreeObjects(t, r)
 	second, err := r.CommitIndex("second")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if second.Manifest.Tree != staged.Tree || countTreeObjects(t, r) != objectsBeforeCommit {
+		t.Fatal("second commit did not reuse the tree stored by add")
 	}
 	firstRoot, err := r.loadTree(first.Manifest.Tree)
 	if err != nil {
@@ -110,6 +139,59 @@ func TestMerkleTreeObjectsAndSubtreeReuse(t *testing.T) {
 	if _, err := r.Verify(ctx); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestCommitBuildsLegacyIndexTreeOnce(t *testing.T) {
+	root := t.TempDir()
+	r, err := Init(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ctx := context.Background()
+	writeFile(t, filepath.Join(root, "legacy.txt"), []byte("legacy index"))
+	if _, err := r.Add(ctx, []string{root}); err != nil {
+		t.Fatal(err)
+	}
+	index, err := r.loadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	index.Tree = ""
+	if err := r.saveIndex(index); err != nil {
+		t.Fatal(err)
+	}
+	commit, err := r.CommitIndex("legacy index")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := r.loadIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Tree == "" || reloaded.Tree != commit.Manifest.Tree {
+		t.Fatalf("legacy index was not upgraded: index=%q commit=%q", reloaded.Tree, commit.Manifest.Tree)
+	}
+}
+
+func countTreeObjects(t *testing.T, r *Repository) int {
+	t.Helper()
+	count := 0
+	for _, kind := range []string{"blobs", "trees"} {
+		err := filepath.WalkDir(filepath.Join(r.MetaDir, kind), func(_ string, entry os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !entry.IsDir() && filepath.Ext(entry.Name()) == ".json" {
+				count++
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return count
 }
 
 // TestLegacyFlatManifestCompatibility writes a version 1 (flat) snapshot by

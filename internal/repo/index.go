@@ -38,6 +38,7 @@ type Status struct {
 type indexFile struct {
 	Version     int    `json:"version"`
 	LogicalSize int64  `json:"logical_size"`
+	Tree        string `json:"tree,omitempty"`
 	Files       []File `json:"files"`
 }
 
@@ -158,11 +159,40 @@ func (r *Repository) Add(ctx context.Context, pathspecs []string) (AddResult, er
 		index.LogicalSize += file.Size
 	}
 	sort.Slice(index.Files, func(i, j int) bool { return index.Files[i].Path < index.Files[j].Path })
+	changed := changedFiles(oldFiles, files)
+	if index.Tree != "" && r.hasTree(index.Tree) {
+		index.Tree, err = r.updateTree(index.Tree, changed)
+	} else {
+		index.Tree, err = r.buildTree(index.Files, true)
+	}
+	if err != nil {
+		return result, err
+	}
 	if err := r.saveIndex(index); err != nil {
 		return result, err
 	}
 	result.Files = len(index.Files)
 	return result, nil
+}
+
+func changedFiles(oldFiles, newFiles map[string]File) map[string]*File {
+	changed := make(map[string]*File)
+	for path, oldFile := range oldFiles {
+		newFile, ok := newFiles[path]
+		if !ok {
+			changed[path] = nil
+		} else if !reflect.DeepEqual(oldFile, newFile) {
+			file := newFile
+			changed[path] = &file
+		}
+	}
+	for path, newFile := range newFiles {
+		if _, ok := oldFiles[path]; !ok {
+			file := newFile
+			changed[path] = &file
+		}
+	}
+	return changed
 }
 
 func (r *Repository) CommitIndex(message string) (CommitResult, error) {
@@ -188,9 +218,16 @@ func (r *Repository) CommitIndex(message string) (CommitResult, error) {
 	if err != nil {
 		return result, err
 	}
-	rootTree, err := r.buildTree(index.Files, true)
-	if err != nil {
-		return result, err
+	rootTree := index.Tree
+	if rootTree == "" || !r.hasTree(rootTree) {
+		rootTree, err = r.buildTree(index.Files, true)
+		if err != nil {
+			return result, err
+		}
+		index.Tree = rootTree
+		if err := r.saveIndex(index); err != nil {
+			return result, err
+		}
 	}
 	if merging {
 		// Refuse to conclude while a conflicted path still holds the
@@ -283,9 +320,12 @@ func (r *Repository) WorktreeStatus(ctx context.Context) (Status, error) {
 	}
 	// Merkle fast path: identical root hashes mean nothing is staged.
 	if headTree != "" {
-		indexTree, err := r.buildTree(index.Files, false)
-		if err != nil {
-			return result, err
+		indexTree := index.Tree
+		if indexTree == "" {
+			indexTree, err = r.buildTree(index.Files, false)
+			if err != nil {
+				return result, err
+			}
 		}
 		if indexTree != headTree {
 			manifest, err := r.loadManifest(result.Head)

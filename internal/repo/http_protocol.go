@@ -284,7 +284,21 @@ func (r *Repository) storeTreeRaw(id string, raw []byte) (bool, error) {
 	if err := validateTreeEntries(tree.Entries); err != nil {
 		return false, err
 	}
-	return r.storeMetaIfAbsent(r.treePath(id), raw)
+	_, statErr := os.Stat(r.treePath(id))
+	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return false, statErr
+	}
+	batch, err := r.newMetaBatch()
+	if err != nil {
+		return false, err
+	}
+	if _, err := batch.addTree(tree); err != nil {
+		return false, err
+	}
+	if err := batch.flush(); err != nil {
+		return false, err
+	}
+	return errors.Is(statErr, fs.ErrNotExist), nil
 }
 
 // storeBlobRaw validates and stores an uploaded blob object.
@@ -309,25 +323,21 @@ func (r *Repository) storeBlobRaw(id string, raw []byte) (bool, error) {
 	if size != blob.Size {
 		return false, errors.New("blob size mismatch")
 	}
-	return r.storeMetaIfAbsent(r.blobPath(id), raw)
-}
-
-func (r *Repository) storeMetaIfAbsent(path string, raw []byte) (bool, error) {
-	if _, err := os.Stat(path); err == nil {
-		return false, nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	_, statErr := os.Stat(r.blobPath(id))
+	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return false, statErr
+	}
+	batch, err := r.newMetaBatch()
+	if err != nil {
 		return false, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if _, err := batch.addBlob(blob); err != nil {
 		return false, err
 	}
-	if err := atomicWrite(path, append([]byte(nil), raw...), 0o444); err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return false, nil
-		}
+	if err := batch.flush(); err != nil {
 		return false, err
 	}
-	return true, nil
+	return errors.Is(statErr, fs.ErrNotExist), nil
 }
 
 func (r *Repository) handleProtocolRef(w http.ResponseWriter, request *http.Request) {
