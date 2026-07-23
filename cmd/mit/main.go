@@ -800,7 +800,7 @@ These are common mit commands used in the same way as git:
   remote                       Manage remote repositories
   push                         Update remote refs and transfer missing blocks
   pull [--rebase|--ff-only]    Fetch and integrate the remote branch
-  serve                        Serve MIT and Git LFS HTTP protocols
+  serve                        Serve MIT, Git smart HTTP, and Git LFS protocols
   count-objects [-v]           Count stored objects and their disk usage
   fsck                         Verify repository connectivity and validity
   gc [--dry-run]               Cleanup unnecessary files and optimize repository

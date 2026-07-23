@@ -5,9 +5,11 @@
 内容定义分块（CDC）、BLAKE3 全局去重和 Zstd 压缩。修改大文件中间的一小部分时，
 本地存储和 MIT 原生网络协议通常都只新增或传输受影响的块。
 
-MIT 同时提供两种远端入口：
+MIT 同时提供三种远端入口：
 
 - MIT 原生 HTTP 协议：快照和二进制都由 MIT 管理，网络只传缺失块。
+- Git smart HTTP 协议：标准 `git` 客户端直接 `clone/fetch/pull/push`，git 对象在
+  服务端映射进 MIT 的 CDC 分块存储（见下文「Git smart HTTP 协议」）。
 - Git LFS 兼容层：代码、文本和 LFS 指针继续走标准 Git；二进制完整文件通过标准
   LFS 上传，服务端再使用 MIT 分块、压缩和去重。
 
@@ -34,6 +36,8 @@ MIT 同时提供两种远端入口：
 - 安全 GC，只删除未被任何快照和暂存区引用的对象，并重写紧凑 pack
 - MIT HTTP 块协议：批量查询对象哈希，只传远端缺失的 CDC 块
 - Git 风格 `remote/push/pull/clone`，支持断点续传和 fast-forward 保护
+- Git smart HTTP 协议：标准 git 客户端直连 `mit serve` 做 clone/fetch/pull/push，
+  git 对象（SHA-1）与 MIT 快照/树/blob 双向映射，推送内容进入 CDC 分块去重存储
 - Git LFS Batch API 兼容层，LFS 文件在服务端继续使用 CDC + Zstd 存储
 - 完整恢复、原子元数据写入、路径穿越防护
 - 对所有被引用对象做解压、长度和哈希完整性校验
@@ -339,17 +343,86 @@ HEAD 为父的普通 commit，并把工作区恢复到 HEAD。栈保存在 `.mit
 
 ### 鉴权与部署
 
-设置 `MIT_TOKEN` 或传入 `mit serve --token` 后，两个协议都要求：
+设置 `MIT_TOKEN` 或传入 `mit serve --token` 后，三个协议都接受两种凭据形式：
 
 ```http
 Authorization: Bearer <token>
 ```
 
-客户端默认读取 `MIT_TOKEN`。生产环境应把服务放在 HTTPS 反向代理后，并在代理层
-配置请求大小、限速、审计和更完整的用户权限；不要通过明文 HTTP 发送 token。
+或 HTTP Basic（用户名任意，密码为 token）。`mit` 客户端默认读取 `MIT_TOKEN` 并
+发送 Bearer；git 客户端通常用 Basic：
+
+```bash
+git clone http://mit:$MIT_TOKEN@127.0.0.1:8080/repo
+# 或者显式发送 Bearer：
+git -c http.extraHeader="Authorization: Bearer $MIT_TOKEN" clone http://127.0.0.1:8080/repo
+```
+
+401 响应同时携带 Bearer 和 Basic 两种 challenge。生产环境应把服务放在 HTTPS 反向
+代理后，并在代理层配置请求大小、限速、审计和更完整的用户权限；不要通过明文 HTTP
+发送 token。
 
 当前一个 `mit serve` 进程服务一个仓库。多仓库路由可以在反向代理或后续仓库服务层
 实现。
+
+## Git smart HTTP 协议
+
+`mit serve` 同时实现 Git smart HTTP 协议 v0（pkt-line 帧、`info/refs` 广告、
+`git-upload-pack`、`git-receive-pack`、side-band-64k 进度通道、packfile v2 的生成
+与解析）。标准 git 客户端无需任何插件即可直连：
+
+```bash
+mit serve --listen 127.0.0.1:8080          # 在某个 mit 仓库中运行
+
+git clone http://127.0.0.1:8080/repo       # 路径前缀任意，按后缀路由
+cd repo
+git pull
+echo change > file && git add -A && git commit -m "change"
+git push origin main                        # 推送进入 MIT 快照历史
+```
+
+### 三种 ID 的关系
+
+git wire 层在映射层处理三套标识符，互不相混：
+
+- **git 对象 ID**：`<type> <size>\0<content>` 的 SHA-1（40 位十六进制），只存在于
+  git wire 层与 `.mit/git/` 映射目录；
+- **MIT 块 ID**：仓库哈希（新仓库 BLAKE3，旧仓库 SHA-256）的原始块内容哈希，
+  继续做跨文件、跨快照去重；推送进来的文件内容按同样的 CDC 参数分块，和本地
+  `mit add` 产生的块完全一致地共享存储；
+- **MIT 快照/tree/blob ID**：仓库哈希对规范化 JSON 的哈希；git 推送的 commit 在
+  服务端落成普通 v2 快照（committer 时间作 `created_at`，commit message 作消息，
+  多父映射到 `merge_parents`），随后可以被 `mit checkout/log/merge/fsck` 正常使用。
+
+LFS 层的 `oid` 仍按 LFS 规范保持完整文件 SHA-256，不受 git wire 层影响。
+
+### 双向映射
+
+- **MIT → git（合成）**：快照确定性地合成为 git commit——tree 递归合成、author/
+  committer 使用固定身份 `mit <mit@localhost>`、时间戳取快照 `created_at`（UTC）。
+  同一快照永远合成同一个 git commit ID，因此 git 客户端反复克隆得到的 SHA-1 稳定。
+  blob/tree 的 SHA-1 按需计算并缓存在 `.mit/git/`。注意合成身份属于编址方案的一
+  部分：未来若修改它，所有已合成历史的 git 侧 ID 都会改变。
+- **git → MIT（持久映射）**：推送的 commit/tree 保留原始字节（git 侧 ID 依赖
+  author/committer 与 tree 条目字节序，无法从 MIT 数据重算），连同
+  commit/tree/blob 的 ID 映射一起存于 `.mit/git/`。推送后再被克隆时按原始字节
+  返回，`git pull` 不会看到伪造历史。
+
+增量 fetch 使用 have/NAK 协商并排除客户端已有的 tree/blob；生成的 pack 不含
+delta（自包含），解析侧完整支持 OFS_DELTA/REF_DELTA 并广告 `no-thin`（客户端总是
+发送自包含 pack）。超过 8 MiB 的 pack 对象在接收时写入磁盘临时文件，不全量进内存。
+
+### Git wire 层的边界
+
+- 分支推送带 stale-info 校验；非 fast-forward 默认拒绝，`git push --force` 允许
+  （与 git 服务端默认一致）；
+- 支持轻量 tag 的推送与广告，支持分支创建与删除（当前签出分支除外）；
+- 不支持 annotated tag（含 tag 对象的 push 整体拒绝）、符号链接、git 子模块
+  （push 时明确报错）、浅克隆/部分克隆（`--depth`、`--filter`，客户端不会发起）；
+- MIT 仓库中同一目录下同时存在文件 `d` 和目录 `d` 的快照无法表示为 git tree，
+  该快照的克隆会报错（MIT 原生协议不受影响）；
+- `.mit/git/` 中的映射与原始对象目前不参与 `gc` 的可达性统计（其引用的 CDC 块经
+  由快照参与统计，不受影响）。
 
 ## Git LFS 兼容层
 
@@ -449,6 +522,7 @@ PNG 已压缩且整体落在一个 CDC 块中，因此这次修改替换了完�
 │   ├── tags/         # 轻量 tag
 │   └── remotes/      # 远端跟踪分支
 ├── lfs/              # Git LFS 文件到 CDC 块的映射
+├── git/              # git wire 层的 ID 映射、推送的原始 git 对象与临时文件
 └── transactions/     # checkout/reset 崩溃恢复事务
 ```
 

@@ -25,7 +25,8 @@ processes.
 }
 ```
 
-- Optional authentication:
+- Optional authentication (HTTP Basic with the token as the password — any
+  username — is also accepted, so stock git clients can authenticate):
 
 ```http
 Authorization: Bearer <token>
@@ -257,6 +258,81 @@ reachability.
 Git LFS basic transfer sends a complete file over the network. It benefits from
 MIT block deduplication on the server, but network-level block incrementality is
 available only through the native MIT protocol.
+
+## Git smart HTTP (git wire) compatibility
+
+The same server also speaks the Git smart HTTP protocol v0, so a stock git
+client can clone, fetch, pull, and push directly:
+
+```text
+GET  <any-prefix>/info/refs?service=git-upload-pack
+POST <any-prefix>/git-upload-pack
+GET  <any-prefix>/info/refs?service=git-receive-pack
+POST <any-prefix>/git-receive-pack
+```
+
+Routes are matched by path suffix, so the repository can be cloned from any URL
+path (`http://host:port/repo`, or the server root). Only the smart protocol is
+implemented; dumb `info/refs` requests without a `service` parameter are
+rejected.
+
+### Wire features
+
+- pkt-line framing; `side-band` and `side-band-64k` multiplexing for pack data,
+  progress, and errors.
+- upload-pack: want/have negotiation with the baseline `NAK` response (no
+  multi-ack), pack closure excludes trees/blobs reachable from the client's
+  haves. Generated packs are self-contained and delta-free; blob content
+  streams from the chunk store instead of being materialized in memory.
+- receive-pack: `report-status` (the report is pkt-line framed and then
+  wrapped in band-1 packets, matching `builtin/receive-pack.c`), `delete-refs`,
+  `no-thin` (clients always send self-contained packs), flush-only probe
+  requests, and per-ref stale-info checks. Non-fast-forward updates are
+  rejected unless the client forces them, matching git server defaults.
+- Received packfiles are fully verified (trailer SHA-1, inflated sizes) and
+  parsed with OFS_DELTA/REF_DELTA resolution; objects larger than 8 MiB spool
+  to disk rather than memory.
+
+### Object id bridging
+
+Three identifier spaces meet here and are kept separate:
+
+- git object ids (SHA-1 over `<type> <size>\0<content>`) live only in the wire
+  layer and the `.mit/git/` mapping store;
+- MIT chunk ids (repository hash — BLAKE3 for new repositories, SHA-256 for
+  legacy ones — over raw chunk content) keep doing global dedup; pushed file
+  content is chunked with the same CDC parameters and shares storage with
+  natively added content;
+- MIT snapshot/tree/blob ids (repository hash over canonical JSON) address the
+  history that git commits become. LFS oids remain whole-file SHA-256 per the
+  LFS spec.
+
+MIT → git is a deterministic synthesis: a snapshot becomes a git commit with
+the fixed identity `mit <mit@localhost>` and the snapshot timestamp, so clones
+are stable without coordination. The synthesized identity is part of the
+addressing scheme; changing it forks the git-side ids of all synthesized
+history. git → MIT cannot recompute original commit metadata, so pushed
+commits and trees are stored byte-identically under `.mit/git/raw/` and every
+id mapping (`snapmap`, `commitmap`, `treemap`, `blobmap`) is persisted; all
+keys are content-addressed and immutable.
+
+Pushed git commits become ordinary v2 snapshots: the committer timestamp
+becomes `created_at`, the message becomes the snapshot message, and additional
+parents become `merge_parents`. They work with `mit checkout`, `log`, `merge`,
+and `fsck`. Pushed branch and lightweight-tag updates move the corresponding
+MIT refs.
+
+### Git wire limitations
+
+- Annotated tags (tag objects) are rejected: push lightweight tags instead.
+- Symlinks and git submodules are rejected at push time.
+- Shallow (`--depth`) and partial (`--filter`) clones are not offered; clients
+  fall back to full clones.
+- A snapshot that contains both a file `d` and a directory `d` in the same
+  directory cannot be represented as a git tree; cloning it fails with a clear
+  error (the native protocol is unaffected).
+- Objects under `.mit/git/` are not part of `gc` reachability (the chunks they
+  reference are, via snapshots).
 
 ## Limits in v1
 
