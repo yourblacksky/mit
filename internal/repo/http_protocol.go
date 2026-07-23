@@ -2,6 +2,7 @@ package repo
 
 import (
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,20 +60,39 @@ func (r *Repository) HTTPHandler(options ServerOptions) http.Handler {
 	mux.HandleFunc("/mit/v1/blobs/", r.handleProtocolBlob)
 	mux.HandleFunc("/mit/v1/refs/heads/", r.handleProtocolRef)
 	r.registerLFSHandlers(mux)
+	mux.HandleFunc("/", r.handleGitWire)
 	if options.Token == "" {
 		return mux
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		const prefix = "Bearer "
-		auth := request.Header.Get("Authorization")
-		if !strings.HasPrefix(auth, prefix) ||
-			subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, prefix)), []byte(options.Token)) != 1 {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="mit"`)
+		if !bearerOrBasicTokenOK(request.Header.Get("Authorization"), options.Token) {
+			// Offer both schemes: native mit clients send Bearer; git
+			// clients typically send Basic (token as the password) after a
+			// Basic challenge, or an explicit Bearer extraHeader.
+			w.Header().Add("WWW-Authenticate", `Bearer realm="mit"`)
+			w.Header().Add("WWW-Authenticate", `Basic realm="mit"`)
 			writeHTTPError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
 		mux.ServeHTTP(w, request)
 	})
+}
+
+// bearerOrBasicTokenOK accepts "Bearer <token>" or HTTP Basic credentials
+// whose password is the token (any username, e.g. http://mit:<token>@host).
+func bearerOrBasicTokenOK(auth, token string) bool {
+	if strings.HasPrefix(auth, "Bearer ") {
+		return subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, "Bearer ")), []byte(token)) == 1
+	}
+	if strings.HasPrefix(auth, "Basic ") {
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(auth, "Basic "))
+		if err != nil {
+			return false
+		}
+		_, password, found := strings.Cut(string(decoded), ":")
+		return found && subtle.ConstantTimeCompare([]byte(password), []byte(token)) == 1
+	}
+	return false
 }
 
 func (r *Repository) handleProtocolInfo(w http.ResponseWriter, request *http.Request) {
