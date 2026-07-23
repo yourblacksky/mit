@@ -50,12 +50,6 @@ func (r *Repository) Checkout(ctx context.Context, revision string, force bool) 
 }
 
 func (r *Repository) checkout(ctx context.Context, revision string, force bool, headMode checkoutHeadMode) (Manifest, error) {
-	lock, err := r.lock("checkout")
-	if err != nil {
-		return Manifest{}, err
-	}
-	defer lock.Release()
-
 	target, err := r.resolveManifest(revision)
 	if err != nil {
 		return Manifest{}, err
@@ -71,18 +65,32 @@ func (r *Repository) checkout(ctx context.Context, revision string, force bool, 
 	if headMode != headAttach {
 		checkoutBranch = ""
 	}
+	return target, r.checkoutFiles(ctx, target.ID, targetFiles, target.LogicalSize, force, headMode, true, checkoutBranch)
+}
+
+// checkoutFiles is the checkout engine: it materializes targetFiles into the
+// working tree transactionally, optionally updates the index, and updates HEAD
+// according to headMode. Callers that apply a synthetic tree (stash apply) can
+// skip the index update so changes appear unstaged.
+func (r *Repository) checkoutFiles(ctx context.Context, targetID string, targetFiles []File, logicalSize int64, force bool, headMode checkoutHeadMode, updateIndex bool, checkoutBranch string) error {
+	lock, err := r.lock("checkout")
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+
 	status, err := r.WorktreeStatus(ctx)
 	if err != nil {
-		return Manifest{}, err
+		return err
 	}
 	if !force && (len(status.Staged) > 0 || len(status.Unstaged) > 0) {
-		return Manifest{}, errors.New("local changes would be overwritten by checkout; commit them or use --force")
+		return errors.New("local changes would be overwritten by checkout; commit them or use --force")
 	}
 	targetMap := fileMap(targetFiles)
 	if !force {
 		for _, path := range status.Untracked {
 			if _, overwritten := targetMap[path]; overwritten {
-				return Manifest{}, fmt.Errorf("untracked file would be overwritten by checkout: %s", path)
+				return fmt.Errorf("untracked file would be overwritten by checkout: %s", path)
 			}
 		}
 	}
@@ -91,11 +99,11 @@ func (r *Repository) checkout(ctx context.Context, revision string, force bool, 
 	if status.Head != "" {
 		current, err := r.loadManifest(status.Head)
 		if err != nil {
-			return Manifest{}, err
+			return err
 		}
 		currentFiles, err = r.manifestFiles(current)
 		if err != nil {
-			return Manifest{}, err
+			return err
 		}
 	}
 	affectedSet := make(map[string]bool)
@@ -116,7 +124,7 @@ func (r *Repository) checkout(ctx context.Context, revision string, force bool, 
 	newDir := filepath.Join(txnDir, "new")
 	backupDir := filepath.Join(txnDir, "backup")
 	if err := os.MkdirAll(newDir, 0o755); err != nil {
-		return Manifest{}, err
+		return err
 	}
 	defer func() {
 		// A committed transaction can always be removed. An uncommitted one is
@@ -126,16 +134,16 @@ func (r *Repository) checkout(ctx context.Context, revision string, force bool, 
 	for _, file := range targetFiles {
 		if err := ctx.Err(); err != nil {
 			_ = os.RemoveAll(txnDir)
-			return Manifest{}, err
+			return err
 		}
 		staged, err := safeJoin(newDir, file.Path)
 		if err != nil {
 			_ = os.RemoveAll(txnDir)
-			return Manifest{}, err
+			return err
 		}
 		if err := r.materializeFile(staged, file); err != nil {
 			_ = os.RemoveAll(txnDir)
-			return Manifest{}, err
+			return err
 		}
 	}
 
@@ -146,40 +154,40 @@ func (r *Repository) checkout(ctx context.Context, revision string, force bool, 
 		workPath, err := safeJoin(r.Root, path)
 		if err != nil {
 			_ = os.RemoveAll(txnDir)
-			return Manifest{}, err
+			return err
 		}
 		info, statErr := os.Lstat(workPath)
 		if statErr == nil {
 			if info.IsDir() {
 				_ = os.RemoveAll(txnDir)
-				return Manifest{}, fmt.Errorf("cannot overwrite directory with tracked file: %s", path)
+				return fmt.Errorf("cannot overwrite directory with tracked file: %s", path)
 			}
 			journal.OriginallyThere[path] = true
 		} else if !errors.Is(statErr, fs.ErrNotExist) {
 			_ = os.RemoveAll(txnDir)
-			return Manifest{}, statErr
+			return statErr
 		}
 	}
 	journal.OldHead, journal.OldHeadExists, err = readOptional(filepath.Join(r.MetaDir, "HEAD"))
 	if err != nil {
 		_ = os.RemoveAll(txnDir)
-		return Manifest{}, err
+		return err
 	}
 	journal.OldLegacy, journal.OldLegacyExists, err = readOptional(filepath.Join(r.MetaDir, "refs", "latest"))
 	if err != nil {
 		_ = os.RemoveAll(txnDir)
-		return Manifest{}, err
+		return err
 	}
 	journal.OldIndex, journal.OldIndexExists, err = readOptional(filepath.Join(r.MetaDir, "index.json"))
 	if err != nil {
 		_ = os.RemoveAll(txnDir)
-		return Manifest{}, err
+		return err
 	}
 	if headMode == headMove {
 		head, headErr := r.Head()
 		if headErr != nil {
 			_ = os.RemoveAll(txnDir)
-			return Manifest{}, headErr
+			return headErr
 		}
 		if head.Branch != "" {
 			journal.OldBranchPath = filepath.ToSlash(filepath.Join("refs", "heads", head.Branch))
@@ -187,20 +195,20 @@ func (r *Repository) checkout(ctx context.Context, revision string, force bool, 
 			journal.OldBranch, journal.OldBranchExists, err = readOptional(branchPath)
 			if err != nil {
 				_ = os.RemoveAll(txnDir)
-				return Manifest{}, err
+				return err
 			}
 		}
 	}
 	if err := writeJournal(txnDir, journal); err != nil {
 		_ = os.RemoveAll(txnDir)
-		return Manifest{}, err
+		return err
 	}
 
-	rollback := func(cause error) (Manifest, error) {
+	rollback := func(cause error) error {
 		if rollbackErr := r.rollbackCheckout(txnDir, journal); rollbackErr != nil {
-			return Manifest{}, fmt.Errorf("%v; rollback also failed: %w", cause, rollbackErr)
+			return fmt.Errorf("%v; rollback also failed: %w", cause, rollbackErr)
 		}
-		return Manifest{}, cause
+		return cause
 	}
 	for _, path := range affected {
 		if !journal.OriginallyThere[path] {
@@ -232,15 +240,17 @@ func (r *Repository) checkout(ctx context.Context, revision string, force bool, 
 		}
 	}
 
-	index := indexFile{Version: formatVersion, LogicalSize: target.LogicalSize, Files: append([]File(nil), targetFiles...)}
-	if err := r.saveIndex(index); err != nil {
-		return rollback(err)
+	if updateIndex {
+		index := indexFile{Version: formatVersion, LogicalSize: logicalSize, Files: append([]File(nil), targetFiles...)}
+		if err := r.saveIndex(index); err != nil {
+			return rollback(err)
+		}
 	}
 	switch headMode {
 	case headMove:
-		err = r.setHead(target.ID)
+		err = r.setHead(targetID)
 	case headAttach:
-		err = r.setCheckoutHead(checkoutBranch, target.ID)
+		err = r.setCheckoutHead(checkoutBranch, targetID)
 	case headKeep:
 		// HEAD and branch refs stay untouched; the caller (e.g. a conflicted
 		// merge) records its own state separately.
@@ -253,9 +263,9 @@ func (r *Repository) checkout(ctx context.Context, revision string, force bool, 
 		return rollback(err)
 	}
 	if err := os.RemoveAll(txnDir); err != nil {
-		return target, fmt.Errorf("checkout completed but transaction cleanup failed: %w", err)
+		return fmt.Errorf("checkout completed but transaction cleanup failed: %w", err)
 	}
-	return target, nil
+	return nil
 }
 
 func (r *Repository) materializeFile(target string, file File) error {

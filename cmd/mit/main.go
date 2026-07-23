@@ -330,11 +330,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "pull":
 		fs := flag.NewFlagSet("pull", flag.ContinueOnError)
 		fs.SetOutput(stderr)
+		rebase := fs.Bool("rebase", false, "rebase the current branch on top of the remote head")
+		ffOnly := fs.Bool("ff-only", false, "fail unless the pull is a fast-forward")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
+		if *rebase && *ffOnly {
+			return errors.New("cannot combine --rebase and --ff-only")
+		}
 		if fs.NArg() > 2 {
-			return errors.New("usage: mit pull [<remote> [<branch>]]")
+			return errors.New("usage: mit pull [--rebase|--ff-only] [<remote> [<branch>]]")
 		}
 		remote, branch := "origin", ""
 		if fs.NArg() >= 1 {
@@ -347,14 +352,60 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		result, err := r.Pull(ctx, remote, branch)
+		strategy := repo.PullMerge
+		if *rebase {
+			strategy = repo.PullRebase
+		} else if *ffOnly {
+			strategy = repo.PullFFOnly
+		}
+		result, err := r.PullWithStrategy(ctx, remote, branch, strategy)
 		if err != nil {
+			var conflict *repo.MergeConflictError
+			if errors.As(err, &conflict) && conflict.Text {
+				for _, path := range conflict.Paths {
+					fmt.Fprintf(stderr, "CONFLICT (content): Merge conflict in %s\n", path)
+				}
+				fmt.Fprintln(stderr, "Automatic merge failed; fix conflicts, 'mit add' the resolved files, and then 'mit commit'.")
+			}
 			return err
 		}
 		fmt.Fprintf(stdout, "From %s\n   %s -> %s (%d objects, %s; %d snapshots)\n",
 			remote, shortID(result.Commit), result.Branch, result.ObjectsTransferred,
 			repo.FormatBytes(result.ObjectBytes), result.Snapshots)
 		return nil
+	case "rebase":
+		fs := flag.NewFlagSet("rebase", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 1 {
+			return errors.New("usage: mit rebase <onto>")
+		}
+		r, err := repo.Open(".")
+		if err != nil {
+			return err
+		}
+		result, err := r.Rebase(ctx, fs.Arg(0))
+		if err != nil {
+			var conflict *repo.MergeConflictError
+			if errors.As(err, &conflict) {
+				fmt.Fprintf(stderr, "rebase conflict in %v; resolve manually (rebase state is not kept yet)\n", conflict.Paths)
+			}
+			return err
+		}
+		switch {
+		case result.UpToDate:
+			fmt.Fprintln(stdout, "Current branch is up to date.")
+		case result.FastForward:
+			fmt.Fprintf(stdout, "Fast-forwarded to %s\n", shortID(result.Manifest.ID))
+		default:
+			fmt.Fprintf(stdout, "Successfully rebased on %s (%d commits rewritten)\n",
+				shortID(result.Manifest.ID), result.Rewritten)
+		}
+		return nil
+	case "stash":
+		return runStash(ctx, args[1:], stdout, stderr)
 	case "serve":
 		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 		fs.SetOutput(stderr)
@@ -629,6 +680,97 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 }
 
+func runStash(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	r, err := repo.Open(".")
+	if err != nil {
+		return err
+	}
+	subcommand := "push"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		subcommand = args[0]
+		args = args[1:]
+	}
+	switch subcommand {
+	case "push", "save":
+		fs := flag.NewFlagSet("stash "+subcommand, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		message := fs.String("m", "", "stash message")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New("usage: mit stash [push|save] [-m <message>]")
+		}
+		entry, saved, err := r.StashPush(ctx, *message)
+		if err != nil {
+			return err
+		}
+		if !saved {
+			fmt.Fprintln(stdout, "No local changes to save")
+			return nil
+		}
+		fmt.Fprintf(stdout, "Saved working directory and index state %s\n", entry.Message)
+		return nil
+	case "list":
+		if len(args) != 0 {
+			return errors.New("usage: mit stash list")
+		}
+		entries, err := r.StashList()
+		if err != nil {
+			return err
+		}
+		for i, entry := range entries {
+			fmt.Fprintf(stdout, "stash@{%d}: %s\n", i, entry.Message)
+		}
+		return nil
+	case "pop", "apply", "drop":
+		fs := flag.NewFlagSet("stash "+subcommand, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		if fs.NArg() > 1 {
+			return fmt.Errorf("usage: mit stash %s [<index>]", subcommand)
+		}
+		position := 0
+		if fs.NArg() == 1 {
+			if _, err := fmt.Sscanf(fs.Arg(0), "%d", &position); err != nil {
+				return fmt.Errorf("invalid stash index %q", fs.Arg(0))
+			}
+		}
+		var entry repo.StashEntry
+		switch subcommand {
+		case "pop":
+			entry, err = r.StashPop(ctx, position)
+		case "apply":
+			entry, err = r.StashApply(ctx, position)
+		case "drop":
+			entry, err = r.StashDrop(position)
+		}
+		if err != nil {
+			var conflict *repo.MergeConflictError
+			if errors.As(err, &conflict) && conflict.Text {
+				for _, path := range conflict.Paths {
+					fmt.Fprintf(stderr, "CONFLICT (content): Merge conflict in %s\n", path)
+				}
+				fmt.Fprintln(stderr, "The stash entry is kept; resolve the conflicts manually.")
+			}
+			return err
+		}
+		switch subcommand {
+		case "pop":
+			fmt.Fprintf(stdout, "Dropped stash@{%d} (%s)\n", position, shortID(entry.ID))
+		case "apply":
+			fmt.Fprintf(stdout, "Applied stash@{%d} (%s)\n", position, entry.Message)
+		case "drop":
+			fmt.Fprintf(stdout, "Dropped stash@{%d} (%s)\n", position, shortID(entry.ID))
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown stash subcommand %q; usage: mit stash [push|save [-m msg]|list|pop [<index>]|apply [<index>]|drop [<index>]]", subcommand)
+	}
+}
+
 func shortID(id string) string {
 	id = strings.TrimSpace(id)
 	if len(id) > 12 {
@@ -652,10 +794,12 @@ These are common mit commands used in the same way as git:
   diff                         Show changes between trees
   reset                        Reset HEAD, index, or working tree
   merge                        Join two development histories
+  rebase <onto>                Replay local commits on top of another commit
+  stash                        Save and restore worktree states
   checkout [-f] <branch|commit> Switch branches or restore working tree files
   remote                       Manage remote repositories
   push                         Update remote refs and transfer missing blocks
-  pull                         Fetch blocks and fast-forward the working tree
+  pull [--rebase|--ff-only]    Fetch and integrate the remote branch
   serve                        Serve MIT and Git LFS HTTP protocols
   count-objects [-v]           Count stored objects and their disk usage
   fsck                         Verify repository connectivity and validity

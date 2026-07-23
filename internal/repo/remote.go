@@ -254,7 +254,23 @@ func (r *Repository) Push(ctx context.Context, remoteName, branch string, force 
 	return result, nil
 }
 
+// PullStrategy selects how pull integrates the fetched remote head.
+type PullStrategy int
+
+const (
+	PullMerge  PullStrategy = iota // default: fast-forward or create a merge commit
+	PullRebase                     // replay local commits onto the remote head
+	PullFFOnly                     // fail unless the pull is a fast-forward
+)
+
+// Pull fetches and integrates with the default merge strategy.
 func (r *Repository) Pull(ctx context.Context, remoteName, branch string) (TransferResult, error) {
+	return r.PullWithStrategy(ctx, remoteName, branch, PullMerge)
+}
+
+// PullWithStrategy fetches the remote branch and integrates it into the
+// current branch using the requested strategy.
+func (r *Repository) PullWithStrategy(ctx context.Context, remoteName, branch string, strategy PullStrategy) (TransferResult, error) {
 	var result TransferResult
 	initialStatus, err := r.WorktreeStatus(ctx)
 	if err != nil {
@@ -263,9 +279,66 @@ func (r *Repository) Pull(ctx context.Context, remoteName, branch string) (Trans
 	if len(initialStatus.Staged) != 0 || len(initialStatus.Unstaged) != 0 {
 		return result, errors.New("cannot pull with staged or unstaged changes")
 	}
-	remoteURL, err := r.RemoteURL(remoteName)
+	if _, pending, err := r.loadMergeState(); err != nil {
+		return result, err
+	} else if pending {
+		return result, errors.New("cannot pull while a merge is in progress (MERGE_STATE exists)")
+	}
+	remoteID, fetchResult, err := r.fetch(ctx, remoteName, branch)
 	if err != nil {
 		return result, err
+	}
+	result = fetchResult
+
+	head, headErr := r.Head()
+	if headErr == nil && head.ID != "" {
+		fastForward, err := r.isAncestor(head.ID, remoteID)
+		if err != nil {
+			return result, err
+		}
+		if !fastForward {
+			upToDate, err := r.isAncestor(remoteID, head.ID)
+			if err != nil {
+				return result, err
+			}
+			if upToDate {
+				return result, nil // already up to date
+			}
+			switch strategy {
+			case PullFFOnly:
+				return result, errors.New("pull is not a fast-forward (--ff-only)")
+			case PullRebase:
+				_, err := r.Rebase(ctx, remoteID)
+				return result, err
+			default:
+				_, err := r.Merge(ctx, remoteID, "")
+				return result, err
+			}
+		}
+	}
+	target, err := r.loadManifest(remoteID)
+	if err != nil {
+		return result, err
+	}
+	targetFiles := fileMap(mustFiles(r, target))
+	for _, path := range initialStatus.Untracked {
+		if _, conflict := targetFiles[path]; conflict {
+			return result, fmt.Errorf("untracked file would be overwritten by pull: %s", path)
+		}
+	}
+	if _, err := r.Reset(ctx, remoteID, ResetHard); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+// fetch downloads the remote branch history (snapshots, tree/blob metadata,
+// and missing chunk objects) and updates refs/remotes/<remote>/<branch>.
+func (r *Repository) fetch(ctx context.Context, remoteName, branch string) (string, TransferResult, error) {
+	var result TransferResult
+	remoteURL, err := r.RemoteURL(remoteName)
+	if err != nil {
+		return "", result, err
 	}
 	client := NewHTTPClient(remoteURL)
 	if branch == "" {
@@ -275,23 +348,23 @@ func (r *Repository) Pull(ctx context.Context, remoteName, branch string) (Trans
 		} else {
 			info, infoErr := client.Info(ctx)
 			if infoErr != nil {
-				return result, infoErr
+				return "", result, infoErr
 			}
 			branch = info.DefaultBranch
 		}
 	}
 	remoteID, exists, err := client.GetRef(ctx, branch)
 	if err != nil {
-		return result, err
+		return "", result, err
 	}
 	if !exists {
-		return result, fmt.Errorf("remote branch %s not found", branch)
+		return "", result, fmt.Errorf("remote branch %s not found", branch)
 	}
 	result.Branch, result.Commit = branch, remoteID
 
 	lock, err := r.lock("pull transfer")
 	if err != nil {
-		return result, err
+		return "", result, err
 	}
 	unlock := true
 	defer func() {
@@ -312,26 +385,26 @@ func (r *Repository) Pull(ctx context.Context, remoteName, branch string) (Trans
 		if _, err := os.Stat(r.snapshotPath(current)); errors.Is(err, fs.ErrNotExist) {
 			raw, err := client.GetSnapshot(ctx, current)
 			if err != nil {
-				return result, err
+				return "", result, err
 			}
 			created, err := r.storeSnapshot(current, raw)
 			if err != nil {
-				return result, err
+				return "", result, err
 			}
 			if created {
 				result.Snapshots++
 			}
 		} else if err != nil {
-			return result, err
+			return "", result, err
 		}
 		manifest, err := r.loadManifest(current)
 		if err != nil {
-			return result, err
+			return "", result, err
 		}
 		if manifest.Version >= manifestVersionTree {
 			meta, err := r.fetchMetaClosure(ctx, client, manifest.Tree)
 			if err != nil {
-				return result, err
+				return "", result, err
 			}
 			result.MetaObjects += meta
 		}
@@ -343,7 +416,7 @@ func (r *Repository) Pull(ctx context.Context, remoteName, branch string) (Trans
 		if manifest.Version >= manifestVersionTree {
 			chunks := make(map[string]struct{})
 			if err := r.walkTreeChunks(manifest.Tree, chunks); err != nil {
-				return result, err
+				return "", result, err
 			}
 			for id := range chunks {
 				if !r.hasObject(id) {
@@ -373,46 +446,23 @@ func (r *Repository) Pull(ctx context.Context, remoteName, branch string) (Trans
 		addInt64(&bytesReceived, int64(len(raw)))
 		return nil
 	}); err != nil {
-		return result, err
+		return "", result, err
 	}
 	result.ObjectsTransferred = len(missing)
 	result.ObjectBytes = bytesReceived
 	trackingPath := filepath.Join(r.MetaDir, "refs", "remotes", remoteName, filepath.FromSlash(branch))
 	if err := os.MkdirAll(filepath.Dir(trackingPath), 0o755); err != nil {
-		return result, err
+		return "", result, err
 	}
 	if err := atomicReplace(trackingPath, []byte(remoteID+"\n"), 0o644); err != nil {
-		return result, err
+		return "", result, err
 	}
 	if err := lock.Release(); err != nil {
-		return result, err
+		return "", result, err
 	}
 	unlock = false
 
-	head, headErr := r.Head()
-	if headErr == nil && head.ID != "" {
-		fastForward, err := r.isAncestor(head.ID, remoteID)
-		if err != nil {
-			return result, err
-		}
-		if !fastForward {
-			return result, errors.New("pull would require a merge; only fast-forward pulls are supported")
-		}
-	}
-	target, err := r.loadManifest(remoteID)
-	if err != nil {
-		return result, err
-	}
-	targetFiles := fileMap(mustFiles(r, target))
-	for _, path := range initialStatus.Untracked {
-		if _, conflict := targetFiles[path]; conflict {
-			return result, fmt.Errorf("untracked file would be overwritten by pull: %s", path)
-		}
-	}
-	if _, err := r.Reset(ctx, remoteID, ResetHard); err != nil {
-		return result, err
-	}
-	return result, nil
+	return remoteID, result, nil
 }
 
 // collectTreeObjects walks a tree closure and records every referenced chunk

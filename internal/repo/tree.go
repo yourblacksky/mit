@@ -69,9 +69,9 @@ func contentHash(value any) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func blobID(blob Blob) string    { return contentHash(blob) }
-func treeID(tree Tree) string    { return contentHash(tree) }
-func emptyTreeID() string        { return treeID(Tree{Version: treeVersion}) }
+func blobID(blob Blob) string { return contentHash(blob) }
+func treeID(tree Tree) string { return contentHash(tree) }
+func emptyTreeID() string     { return treeID(Tree{Version: treeVersion}) }
 func (t Tree) entryMap() map[string]TreeEntry {
 	entries := make(map[string]TreeEntry, len(t.Entries))
 	for _, entry := range t.Entries {
@@ -791,4 +791,3 @@ func (r *Repository) mergeBlobContents(baseEntry TreeEntry, baseOK bool, oursEnt
 	}
 	return id, clean, nil
 }
-

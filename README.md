@@ -129,12 +129,18 @@ mit tag -d <tag>
 mit diff [--cached|--stat|--name-status] [<commit> [<commit>]]
 mit reset [--soft|--mixed|--hard] [<commit>]
 mit merge [-m <message>] <commit>
+mit rebase <onto>
+mit stash [push|save [-m <message>]]
+mit stash list
+mit stash pop [<index>]
+mit stash apply [<index>]
+mit stash drop [<index>]
 mit checkout [-f|--force] <commit>
 mit remote [-v]
 mit remote add <name> <url>
 mit remote remove <name>
 mit push [--force] [<remote> [<branch>]]
-mit pull [<remote> [<branch>]]
+mit pull [--rebase|--ff-only] [<remote> [<branch>]]
 mit serve [--listen <address>] [--token <token>]
 mit count-objects [-v]
 mit fsck
@@ -295,8 +301,21 @@ push 流程：
 5. 使用旧 ID + 新 ID 原子更新远端引用，避免并发覆盖。
 
 pull/clone 反向执行同一流程。下载中断后，已落盘的对象和快照保持有效；再次执行会
-重新扫描快照引用并只下载仍然缺失的块。`pull` 只接受 fast-forward，也会拒绝覆盖
+重新扫描快照引用并只下载仍然缺失的块。`pull` 默认使用 merge 策略整合远端：可以
+fast-forward 时直接推进；本地与远端分叉时自动创建 merge commit（文本冲突会带标记
+并暂停）。`mit pull --rebase` 改为把本地提交按第一父链重放到远端 head 之上，
+`mit pull --ff-only` 在非 fast-forward 时直接失败。两种整合方式都会拒绝覆盖
 暂存、未暂存或冲突的未跟踪文件。
+
+`mit rebase <onto>` 把当前分支相对共同祖先的第一父链提交逐个三方重放到 `<onto>`
+之上；已经包含在上游的空变化会被丢弃。发生冲突时 rebase 不移动 HEAD 也不改动
+工作区（暂不保留 rebase 续传状态）。
+
+`mit stash` 把已跟踪工作区状态（暂存 + 未暂存，不含未跟踪文件）保存为一个以当前
+HEAD 为父的普通 commit，并把工作区恢复到 HEAD。栈保存在 `.mit/stash.json`，栈顶
+同时写入 `refs/stash`。`apply`/`pop` 通过三方合并把 stash 应用回工作区，变化以
+未暂存形式出现；文本冲突同样产生标记并保留栈项。与 Git 的差异：stash 不区分保存
+暂存区和工作区两个状态，`apply` 也要求工作区干净。
 
 服务端在更新分支前会重新检查：
 
@@ -451,6 +470,7 @@ v2，无需显式迁移。push/pull 时 tree 和 blob 通过
 ## 设计取舍
 
 目前只处理普通文件，tag 也是轻量 tag。三方 merge 支持无冲突文件合并、文本逐行
-diff3 合并（含冲突标记和 MERGE_STATE 生命周期）以及二进制冲突拒绝。符号链接、
-空目录、rebase、多仓库服务端、S3 后端会在后续版本补齐。checkout 暂不支持历史树
-中“同一路径从普通文件变成目录”这类结构转换。
+diff3 合并（含冲突标记和 MERGE_STATE 生命周期）以及二进制冲突拒绝。rebase 按
+第一父链重放且冲突时不保留续传状态。符号链接、空目录、多仓库服务端、S3 后端
+会在后续版本补齐。checkout 暂不支持历史树中“同一路径从普通文件变成目录”这类
+结构转换。

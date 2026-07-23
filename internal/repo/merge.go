@@ -32,9 +32,9 @@ func (e *MergeConflictError) Error() string {
 
 // mergeState records a merge stopped by text conflicts (Git's MERGE_HEAD).
 type mergeState struct {
-	Theirs    string                `json:"theirs"`
-	Message   string                `json:"message"`
-	Conflicts []mergeStateConflict  `json:"conflicts"`
+	Theirs    string               `json:"theirs"`
+	Message   string               `json:"message"`
+	Conflicts []mergeStateConflict `json:"conflicts"`
 }
 
 type mergeStateConflict struct {
