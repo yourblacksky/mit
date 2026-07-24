@@ -149,15 +149,23 @@ Git 对象会映射为 MIT 快照、tree 和 blob，文件内容进入同一套 
 ```bash
 git lfs install
 git lfs track "*.glb" "*.psd" "*.flac"
-git config lfs.url https://mit.example.com/info/lfs
 
 git add .gitattributes model.glb
 git commit -m "add model"
 git push
 ```
 
+LFS API 支持与 Git 仓库相同的路径前缀，例如从
+`https://mit.example.com/repo` clone 时会自动使用
+`https://mit.example.com/repo/info/lfs`；通常不需要另外设置 `lfs.url`。
+
 LFS 文件上传后仍会在服务端进行分块、压缩和去重。受 Git LFS basic transfer
 规范限制，网络传输单位仍是完整文件。
+
+如果一个仓库先通过原生 `mit add/commit` 导入了已经展开的 LFS 实体，Git smart
+HTTP 导出会读取版本内的 `.gitattributes`，把 `filter=lfs` 路径合成为标准 pointer，
+并让 LFS download 直接复用实体已有的 CDC chunks，不复制大文件。Git push 回来的
+pointer 也会映射回同一实体，因此原生 `mit checkout` 仍恢复完整文件。
 
 ## 命令速查
 

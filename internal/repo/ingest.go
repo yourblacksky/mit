@@ -173,8 +173,18 @@ func (s *gitMapStore) commitBytes(sha string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if synthSHA != sha {
-		return nil, fmt.Errorf("git commit mapping inconsistency: %s synthesized to %s", shortGitSHA(sha), shortGitSHA(synthSHA))
+	if synthSHA == sha {
+		return raw, nil
 	}
-	return raw, nil
+	legacyRaw, legacySHA, err := s.legacySynthCommit(snapshotID)
+	if err != nil {
+		return nil, err
+	}
+	if legacySHA == sha {
+		return legacyRaw, nil
+	}
+	return nil, fmt.Errorf(
+		"git commit mapping inconsistency: %s synthesized to %s (current) or %s (legacy)",
+		shortGitSHA(sha), shortGitSHA(synthSHA), shortGitSHA(legacySHA),
+	)
 }

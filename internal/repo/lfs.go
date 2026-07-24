@@ -79,7 +79,7 @@ func (r *Repository) handleLFSBatch(w http.ResponseWriter, request *http.Request
 		writeLFSError(w, http.StatusUnprocessableEntity, "too many LFS objects")
 		return
 	}
-	base := requestBaseURL(request)
+	base := lfsEndpointBase(requestSchemeHost(request), request.URL.Path)
 	actionHeader := map[string]string{}
 	if authorization := request.Header.Get("Authorization"); authorization != "" {
 		actionHeader["Authorization"] = authorization
@@ -101,13 +101,13 @@ func (r *Repository) handleLFSBatch(w http.ResponseWriter, request *http.Request
 				item.Error = &lfsObjectError{Code: 404, Message: "LFS object not found"}
 			} else {
 				item.Actions = map[string]lfsAction{
-					"download": {Href: base + "/info/lfs/objects/" + object.OID, Header: actionHeader},
+					"download": {Href: base + "/objects/" + object.OID, Header: actionHeader},
 				}
 			}
 		} else if !exists {
 			item.Actions = map[string]lfsAction{
-				"upload": {Href: base + "/info/lfs/objects/" + object.OID, Header: actionHeader},
-				"verify": {Href: base + "/info/lfs/objects/" + object.OID + "/verify", Header: actionHeader},
+				"upload": {Href: base + "/objects/" + object.OID, Header: actionHeader},
+				"verify": {Href: base + "/objects/" + object.OID + "/verify", Header: actionHeader},
 			}
 		}
 		response.Objects = append(response.Objects, item)
@@ -117,7 +117,13 @@ func (r *Repository) handleLFSBatch(w http.ResponseWriter, request *http.Request
 }
 
 func (r *Repository) handleLFSObject(w http.ResponseWriter, request *http.Request) {
-	suffix := strings.TrimPrefix(request.URL.Path, "/info/lfs/objects/")
+	marker := "/info/lfs/objects/"
+	index := strings.LastIndex(request.URL.Path, marker)
+	if index < 0 {
+		writeLFSError(w, http.StatusNotFound, "LFS object endpoint not found")
+		return
+	}
+	suffix := request.URL.Path[index+len(marker):]
 	verify := strings.HasSuffix(suffix, "/verify")
 	oid := strings.TrimSuffix(suffix, "/verify")
 	if !validHash(oid) {
@@ -195,21 +201,26 @@ func (r *Repository) handleLFSUpload(w http.ResponseWriter, request *http.Reques
 		return
 	}
 	record := lfsRecord{Version: 1, OID: oid, Size: written, Chunks: file.Chunks}
-	raw, err := json.MarshalIndent(record, "", "  ")
-	if err != nil {
-		writeLFSError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	path := r.lfsRecordPath(oid)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		writeLFSError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if err := atomicWrite(path, append(raw, '\n'), 0o444); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := r.writeLFSRecord(record); err != nil {
 		writeLFSError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+func (r *Repository) writeLFSRecord(record lfsRecord) error {
+	raw, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := r.lfsRecordPath(record.OID)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if err := atomicWrite(path, append(raw, '\n'), 0o444); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return nil
 }
 
 func (r *Repository) handleLFSDownload(w http.ResponseWriter, request *http.Request, oid string) {
@@ -320,7 +331,7 @@ func (r *Repository) lfsRecordPath(oid string) string {
 	return filepath.Join(r.MetaDir, "lfs", "objects", oid[:2], oid[2:]+".json")
 }
 
-func requestBaseURL(request *http.Request) string {
+func requestSchemeHost(request *http.Request) string {
 	scheme := request.Header.Get("X-Forwarded-Proto")
 	if scheme == "" {
 		scheme = "http"

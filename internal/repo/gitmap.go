@@ -96,17 +96,24 @@ func (s *gitMapStore) writeRaw(kind, key string, raw []byte) error {
 //	treesyn:   mit tree id -> git tree sha (synthesis cache)
 //	blobmap:   git blob sha -> JSON {modes: {git mode -> mit blob id}}
 //	blobsyn:   mit blob id -> git blob sha (synthesis cache)
+//	commitsyn2: mit snapshot id -> current synthesized git commit sha
+//	lfstreesyn: mit snapshot id -> LFS-aware synthesized root git tree sha
+//	lfsblob:    mit entity blob id -> whole-file LFS SHA-256 oid
 //	raw/commits, raw/trees: original pushed git objects
 const (
-	gitMapSnap    = "snapmap"
-	gitMapCommit  = "commitmap"
-	gitMapTree    = "treemap"
-	gitMapTreeSyn = "treesyn"
-	gitMapBlob    = "blobmap"
-	gitMapBlobSyn = "blobsyn"
-	gitRawCommit  = "raw/commits"
-	gitRawTree    = "raw/trees"
-	gitTmp        = "tmp"
+	gitMapSnap       = "snapmap"
+	gitMapCommit     = "commitmap"
+	gitMapCommitSyn  = "commitsyn2"
+	gitMapTree       = "treemap"
+	gitMapTreeSyn    = "treesyn"
+	gitMapLFSTreeSyn = "lfstreesyn"
+	gitMapBlob       = "blobmap"
+	gitMapBlobSyn    = "blobsyn"
+	gitMapLFSBlob    = "lfsblob"
+	gitRawCommit     = "raw/commits"
+	gitRawTree       = "raw/trees"
+	gitRawBlob       = "raw/blobs"
+	gitTmp           = "tmp"
 )
 
 // snapshotForCommit resolves a git commit id to a mit snapshot.
@@ -118,6 +125,11 @@ func (s *gitMapStore) snapshotForCommit(sha string) (string, error) {
 // synthesizing (and caching) it when needed.
 func (s *gitMapStore) commitForSnapshot(snapshotID string) (string, error) {
 	if sha, err := s.read(gitMapCommit, snapshotID); err == nil && validGitSHA(sha) {
+		if _, rawErr := s.readRaw(gitRawCommit, sha); rawErr == nil {
+			return sha, nil // Preserve the exact identity of a pushed commit.
+		}
+	}
+	if sha, err := s.read(gitMapCommitSyn, snapshotID); err == nil && validGitSHA(sha) {
 		return sha, nil
 	}
 	_, sha, err := s.synthCommit(snapshotID)
@@ -190,11 +202,7 @@ func (s *gitMapStore) synthCommit(snapshotID string) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	rootTree, err := s.r.manifestTreeID(manifest)
-	if err != nil {
-		return nil, "", err
-	}
-	_, treeSHA, err := s.synthTree(rootTree)
+	treeSHA, err := s.snapshotTreeSHA(snapshotID, manifest)
 	if err != nil {
 		return nil, "", fmt.Errorf("snapshot %s: %w", shortHash(snapshotID), err)
 	}
@@ -220,7 +228,55 @@ func (s *gitMapStore) synthCommit(snapshotID string) ([]byte, string, error) {
 	if err := s.write(gitMapCommit, snapshotID, sha); err != nil {
 		return nil, "", err
 	}
+	if err := s.write(gitMapCommitSyn, snapshotID, sha); err != nil {
+		return nil, "", err
+	}
 	return raw, sha, nil
+}
+
+// legacySynthCommit reconstructs the pre-LFS-export synthetic commit. Existing
+// Git commits may name one of these commits as a parent, so changing the
+// preferred synthesis must not make the old object id unreadable.
+func (s *gitMapStore) legacySynthCommit(snapshotID string) ([]byte, string, error) {
+	manifest, err := s.r.loadManifest(snapshotID)
+	if err != nil {
+		return nil, "", err
+	}
+	rootTree, err := s.r.manifestTreeID(manifest)
+	if err != nil {
+		return nil, "", err
+	}
+	treeSHA, err := s.cachedOrSynthTreeSHA(rootTree)
+	if err != nil {
+		return nil, "", err
+	}
+	commit := gitCommit{
+		Tree:      treeSHA,
+		Author:    s.synthIdentity(manifest.CreatedAt),
+		Committer: s.synthIdentity(manifest.CreatedAt),
+		Message:   manifest.Message,
+	}
+	for _, parent := range manifestParents(manifest) {
+		parentSHA, err := s.legacyCommitForSnapshot(parent)
+		if err != nil {
+			return nil, "", err
+		}
+		commit.Parents = append(commit.Parents, parentSHA)
+	}
+	raw := formatGitCommit(commit)
+	sha := gitObjectID(gitObjCommit, raw)
+	if err := s.write(gitMapSnap, sha, snapshotID); err != nil {
+		return nil, "", err
+	}
+	return raw, sha, nil
+}
+
+func (s *gitMapStore) legacyCommitForSnapshot(snapshotID string) (string, error) {
+	if sha, err := s.read(gitMapCommit, snapshotID); err == nil && validGitSHA(sha) {
+		return sha, nil
+	}
+	_, sha, err := s.legacySynthCommit(snapshotID)
+	return sha, err
 }
 
 // synthTree builds the deterministic git tree for a mit tree and caches the
@@ -350,11 +406,27 @@ func (s *gitMapStore) commitParentsAndTree(sha string) (parents []string, tree s
 	if err != nil {
 		return nil, "", err
 	}
-	rootTree, err := s.r.manifestTreeID(manifest)
-	if err != nil {
-		return nil, "", err
+	currentSHA, _ := s.read(gitMapCommitSyn, snapshotID)
+	if legacySHA, readErr := s.read(gitMapCommit, snapshotID); readErr == nil &&
+		legacySHA == sha && currentSHA != sha {
+		rootTree, treeErr := s.r.manifestTreeID(manifest)
+		if treeErr != nil {
+			return nil, "", treeErr
+		}
+		treeSHA, treeErr := s.cachedOrSynthTreeSHA(rootTree)
+		if treeErr != nil {
+			return nil, "", treeErr
+		}
+		for _, parent := range manifestParents(manifest) {
+			parentSHA, parentErr := s.legacyCommitForSnapshot(parent)
+			if parentErr != nil {
+				return nil, "", parentErr
+			}
+			parents = append(parents, parentSHA)
+		}
+		return parents, treeSHA, nil
 	}
-	treeSHA, err := s.cachedOrSynthTreeSHA(rootTree)
+	treeSHA, err := s.snapshotTreeSHA(snapshotID, manifest)
 	if err != nil {
 		return nil, "", err
 	}

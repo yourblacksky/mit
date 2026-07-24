@@ -39,6 +39,10 @@ const (
 func (r *Repository) handleGitWire(w http.ResponseWriter, request *http.Request) {
 	path := request.URL.Path
 	switch {
+	case strings.HasSuffix(path, "/info/lfs/objects/batch"):
+		r.handleLFSBatch(w, request)
+	case strings.Contains(path, "/info/lfs/objects/"):
+		r.handleLFSObject(w, request)
 	case strings.HasSuffix(path, "/info/refs") && request.Method == http.MethodGet:
 		r.handleGitInfoRefs(w, request)
 	case strings.HasSuffix(path, "/git-upload-pack") && request.Method == http.MethodPost:
@@ -374,6 +378,13 @@ func (r *Repository) gitClosure(wants []string, haves map[string]bool) ([]gitPac
 		})
 	}
 	for _, sha := range blobOrder {
+		if raw, err := maps.readRaw(gitRawBlob, sha); err == nil {
+			objects = append(objects, gitPackObject{
+				SHA: sha, Type: gitObjBlob, Size: int64(len(raw)),
+				Open: memOpener(raw),
+			})
+			continue
+		}
 		blob, err := maps.blobForGitSHA(sha)
 		if err != nil {
 			return nil, fmt.Errorf("blob %s: %w", shortGitSHA(sha), err)
@@ -568,6 +579,15 @@ func (s *gitReceiveSession) ensureBlob(sha, mode, path string) (string, error) {
 		}
 	}
 	entry, ok := s.pack[sha]
+	if !ok {
+		if raw, rawErr := s.maps.readRaw(gitRawBlob, sha); rawErr == nil {
+			entry = &gitPackEntry{
+				SHA: sha, Type: gitObjBlob, Size: int64(len(raw)),
+				spool: &gitSpool{mem: raw, size: int64(len(raw))},
+			}
+			ok = true
+		}
+	}
 	if !ok || entry.Type != gitObjBlob {
 		return "", fmt.Errorf("git blob %s (%s) is missing from the pack", shortGitSHA(sha), path)
 	}
@@ -575,7 +595,27 @@ func (s *gitReceiveSession) ensureBlob(sha, mode, path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", path, err)
 	}
-	blob, err := s.ingestBlob(entry, path, perm)
+	var blob Blob
+	if entry.Size <= lfsPointerMaxBytes {
+		raw, readErr := entry.spool.readAll()
+		if readErr != nil {
+			return "", fmt.Errorf("%s: %w", path, readErr)
+		}
+		var pointer bool
+		blob, pointer, err = s.r.blobForLFSPointer(raw, perm)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", path, err)
+		}
+		if pointer {
+			if err := s.maps.writeRaw(gitRawBlob, sha, raw); err != nil {
+				return "", err
+			}
+		} else {
+			blob, err = s.ingestBlob(entry, path, perm)
+		}
+	} else {
+		blob, err = s.ingestBlob(entry, path, perm)
+	}
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", path, err)
 	}

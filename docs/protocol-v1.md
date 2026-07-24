@@ -248,12 +248,32 @@ The same server exposes Git LFS basic transfer:
 POST    /info/lfs/objects/batch
 PUT/GET /info/lfs/objects/{oid}
 POST    /info/lfs/objects/{oid}/verify
+
+POST    /<repo>/info/lfs/objects/batch
+PUT/GET /<repo>/info/lfs/objects/{oid}
+POST    /<repo>/info/lfs/objects/{oid}/verify
 ```
+
+The repository-prefixed form is the default endpoint derived by Git LFS from a
+smart HTTP remote such as `https://host/repo`; action URLs preserve that
+prefix.
 
 The LFS `oid` is SHA-256 of the complete file. Uploads are streamed to a
 temporary file while hashing, then content-defined-chunked into MIT objects.
 The LFS record stores the ordered chunk list and participates in MIT GC
 reachability.
+
+When a native MIT snapshot contains expanded entities plus versioned
+`.gitattributes` rules using `filter=lfs`, MIT synthesizes standard pointer
+blobs for the Git tree. It creates LFS records that reference the entity's
+existing CDC chunks, so this conversion does not duplicate file content.
+Common root and nested attribute patterns, including `**`, and later
+`filter` overrides are applied in repository order.
+
+On receive-pack, a valid LFS pointer is resolved back to its uploaded LFS
+record. The resulting MIT snapshot references the entity chunks rather than
+the pointer bytes, so native MIT checkout and Git LFS checkout both restore
+the complete file. A push referencing a missing LFS oid is rejected.
 
 Git LFS basic transfer sends a complete file over the network. It benefits from
 MIT block deduplication on the server, but network-level block incrementality is
@@ -315,6 +335,11 @@ history. git → MIT cannot recompute original commit metadata, so pushed
 commits and trees are stored byte-identically under `.mit/git/raw/` and every
 id mapping (`snapmap`, `commitmap`, `treemap`, `blobmap`) is persisted; all
 keys are content-addressed and immutable.
+
+Changing a native snapshot from entity blobs to synthesized LFS pointers
+changes its preferred Git tree and commit ids. Previously synthesized ids stay
+readable as legacy objects so existing pushed commits and branches that name
+those ids as parents remain connected.
 
 Pushed git commits become ordinary v2 snapshots: the committer timestamp
 becomes `created_at`, the message becomes the snapshot message, and additional
