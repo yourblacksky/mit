@@ -468,12 +468,12 @@ LFS `oid` 是完整文件的 SHA-256。上传时服务端流式校验完整文�
 | 标准 `git-lfs` | 是 | 否，LFS basic transfer 上传完整文件 |
 
 因此，大二进制高频版本迭代优先使用 MIT 原生协议；Git LFS 层用于兼容现有
-GitHub/GitLab/Gitee 工作流和 Git 工具链。
+GitHub/GitLab 工作流和 Git 工具链。
 
 Git + MIT LFS 的数据流是：
 
 ```text
-代码、文本、LFS 指针字符串 ──标准 Git──> GitHub / GitLab / Gitee
+代码、文本、LFS 指针字符串 ──标准 Git──> GitHub / GitLab
 
 真实二进制 ──标准 Git LFS 完整文件上传──> MIT LFS 服务
                                           └─> CDC 分块
@@ -485,8 +485,6 @@ Git + MIT LFS 的数据流是：
 LFS 网络增量。需要网络块级增量时使用 `mit push/pull/clone`。
 
 ## 实际混合素材测试
-
-公开测试仓库：[blasky/mit-tester](https://gitee.com/blasky/mit-tester)
 
 测试覆盖 TXT、Go 源码、PNG 和 MP4，包括顺序版本、历史恢复、分支分叉、无冲突
 三方合并、二进制冲突拒绝、repack 和 pack 后恢复。
