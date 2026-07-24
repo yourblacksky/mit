@@ -227,8 +227,9 @@ commit
 - 数据块按内容哈希寻址，相同内容只保存一次。
 - blob 记录文件元数据和块列表，tree 记录目录结构。
 - 未变化的目录复用原 tree，diff、merge 和 status 只下钻变化的子树。
-- `.mit/index.json` 另存 size、mtime、ctime、mode 和 inode 作为工作树缓存；
-  这些字段不进入 blob/tree/commit，不会改变版本 ID。
+- `.mit/index.json` 另存 size、mtime、ctime、mode 和文件身份作为工作树缓存
+  （Unix 使用 inode，Windows 使用 volume serial + File ID）；这些字段不进入
+  blob/tree/commit，不会改变版本 ID。
 - 一次 `mit add` 产生的新块会写入一个临时 pack，变化文件可并行处理；
   pack 完成后再统一同步并原子发布，避免每个块单独 `fsync`。
 - 每个快照都是完整视图，恢复时直接拼装数据块，不依赖长 delta 链。

@@ -208,7 +208,7 @@ type addJobResult struct {
 }
 
 func stageAddCandidate(files map[string]File, stats map[string]indexStat, jobs map[string]addJob, oldFiles map[string]File, oldStats map[string]indexStat, path, rel string, info fs.FileInfo) {
-	current := statFromFileInfo(info)
+	current := statFromFileInfo(path, info)
 	if previous, tracked := oldFiles[rel]; tracked {
 		if cached, ok := oldStats[rel]; ok && cached.matches(current) {
 			files[rel] = previous
@@ -267,7 +267,7 @@ func (r *Repository) ingestAddJobs(ctx context.Context, jobs map[string]addJob) 
 					after, statErr := os.Lstat(job.path)
 					if statErr != nil {
 						err = statErr
-					} else if current := statFromFileInfo(after); !job.stat.matches(current) {
+					} else if current := statFromFileInfo(job.path, after); !job.stat.matches(current) {
 						err = fmt.Errorf("file changed while adding: %s", job.rel)
 					}
 				}
@@ -514,7 +514,7 @@ func (r *Repository) WorktreeStatus(ctx context.Context) (Status, error) {
 			result.Unstaged = append(result.Unstaged, Change{Code: "M", Path: rel})
 			return nil
 		}
-		if cached, ok := index.Stats[rel]; ok && cached.matches(statFromFileInfo(info)) {
+		if cached, ok := index.Stats[rel]; ok && cached.matches(statFromFileInfo(path, info)) {
 			return nil
 		}
 		sum, err := r.hashFile(path)

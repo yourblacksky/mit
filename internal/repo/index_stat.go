@@ -14,10 +14,11 @@ type indexStat struct {
 	CtimeNS int64  `json:"ctime_ns"`
 	Mode    uint32 `json:"mode"`
 	Inode   uint64 `json:"inode"`
+	FileID  string `json:"file_id,omitempty"`
 }
 
 func (s indexStat) matches(other indexStat) bool {
-	return s == other
+	return statIdentityValid(s) && statIdentityValid(other) && s == other
 }
 
 // statFromFileInfo is implemented in platform-specific files (index_stat_unix.go, index_stat_windows.go).
@@ -33,7 +34,7 @@ func worktreeStats(root string, files []File) (map[string]indexStat, error) {
 		if err != nil {
 			return nil, err
 		}
-		stats[file.Path] = statFromFileInfo(info)
+		stats[file.Path] = statFromFileInfo(path, info)
 	}
 	return stats, nil
 }

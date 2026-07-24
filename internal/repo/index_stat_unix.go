@@ -7,7 +7,7 @@ import (
 	"reflect"
 )
 
-func statFromFileInfo(info fs.FileInfo) indexStat {
+func statFromFileInfo(_ string, info fs.FileInfo) indexStat {
 	stat := indexStat{
 		Size:    info.Size(),
 		MtimeNS: info.ModTime().UnixNano(),
@@ -47,4 +47,8 @@ func statFromFileInfo(info fs.FileInfo) indexStat {
 		}
 	}
 	return stat
+}
+
+func statIdentityValid(stat indexStat) bool {
+	return stat.Inode != 0 && stat.CtimeNS != 0
 }
