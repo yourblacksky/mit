@@ -1,9 +1,7 @@
 package repo
 
 import (
-	"io/fs"
 	"os"
-	"reflect"
 )
 
 // indexStat is worktree-only metadata used to avoid re-reading files whose
@@ -18,51 +16,11 @@ type indexStat struct {
 	Inode   uint64 `json:"inode"`
 }
 
-func statFromFileInfo(info fs.FileInfo) indexStat {
-	stat := indexStat{
-		Size:    info.Size(),
-		MtimeNS: info.ModTime().UnixNano(),
-		Mode:    uint32(info.Mode()),
-	}
-	value := reflect.ValueOf(info.Sys())
-	for value.IsValid() && value.Kind() == reflect.Pointer {
-		if value.IsNil() {
-			return stat
-		}
-		value = value.Elem()
-	}
-	if !value.IsValid() || value.Kind() != reflect.Struct {
-		return stat
-	}
-	if inode := value.FieldByName("Ino"); inode.IsValid() && inode.CanUint() {
-		stat.Inode = inode.Uint()
-	}
-	for _, name := range []string{"Ctimespec", "Ctim"} {
-		timespec := value.FieldByName(name)
-		if !timespec.IsValid() {
-			continue
-		}
-		for timespec.Kind() == reflect.Pointer {
-			if timespec.IsNil() {
-				break
-			}
-			timespec = timespec.Elem()
-		}
-		if timespec.Kind() != reflect.Struct {
-			continue
-		}
-		sec, nsec := timespec.FieldByName("Sec"), timespec.FieldByName("Nsec")
-		if sec.IsValid() && sec.CanInt() && nsec.IsValid() && nsec.CanInt() {
-			stat.CtimeNS = sec.Int()*1_000_000_000 + nsec.Int()
-			break
-		}
-	}
-	return stat
-}
-
 func (s indexStat) matches(other indexStat) bool {
 	return s == other
 }
+
+// statFromFileInfo is implemented in platform-specific files (index_stat_unix.go, index_stat_windows.go).
 
 func worktreeStats(root string, files []File) (map[string]indexStat, error) {
 	stats := make(map[string]indexStat, len(files))
