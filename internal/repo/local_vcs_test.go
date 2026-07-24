@@ -143,7 +143,7 @@ func TestRepackAndReadPackedObjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Objects == 0 || result.LooseRemoved == 0 || result.PackBytes == 0 || result.IndexBytes == 0 {
+	if result.Objects == 0 || result.PackBytes == 0 || result.IndexBytes == 0 {
 		t.Fatalf("unexpected repack result: %+v", result)
 	}
 	if loose := countLooseObjects(filepath.Join(r.MetaDir, "objects")); loose != 0 {
@@ -177,14 +177,15 @@ func TestRepackAndReadPackedObjects(t *testing.T) {
 	changed := append([]byte(nil), data...)
 	copy(changed[2<<20:(2<<20)+64], bytes.Repeat([]byte{0xff}, 64))
 	writeFile(t, path, changed)
+	objectsBeforeAdd := len(r.packIndex)
 	if _, err := r.Add(ctx, []string{path}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.CommitIndex("after pack"); err != nil {
 		t.Fatal(err)
 	}
-	if countLooseObjects(filepath.Join(r.MetaDir, "objects")) == 0 {
-		t.Fatal("new content after repack did not create a loose object")
+	if len(r.packIndex) <= objectsBeforeAdd {
+		t.Fatal("new content after repack was not added to a batch pack")
 	}
 	if _, err := r.Repack(ctx); err != nil {
 		t.Fatal(err)

@@ -244,7 +244,14 @@ func (r *Repository) checkoutFiles(ctx context.Context, targetID, targetTree str
 	}
 
 	if updateIndex {
-		index := indexFile{Version: formatVersion, LogicalSize: logicalSize, Tree: targetTree, Files: append([]File(nil), targetFiles...)}
+		stats, err := worktreeStats(r.Root, targetFiles)
+		if err != nil {
+			return rollback(err)
+		}
+		index := indexFile{
+			Version: formatVersion, LogicalSize: logicalSize, Tree: targetTree,
+			Files: append([]File(nil), targetFiles...), Stats: stats,
+		}
 		if err := r.saveIndex(index); err != nil {
 			return rollback(err)
 		}

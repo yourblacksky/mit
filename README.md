@@ -26,6 +26,7 @@ MIT 保留 Git 熟悉的 `add / commit / branch / merge / push / pull / clone` �
 | 增量存储 | FastCDC 风格分块，局部修改只产生受影响的新块 |
 | 内容寻址 | 新仓库使用 BLAKE3，跨文件、跨快照全局去重 |
 | 按需压缩 | 使用 Zstandard；对 ZIP、GLB、WebP 等已压缩格式自动跳过 |
+| 快速暂存 | index stat cache 跳过未变化文件，变化文件并行分块、哈希和压缩 |
 | Merkle 快照 | commit 引用 tree/blob，只遍历发生变化的目录 |
 | Git 风格历史 | 支持分支、轻量标签、detached HEAD、短 ID 和 first-parent log |
 | 合并与整理 | 支持三方合并、文本 diff3、rebase、stash 和三种 reset 模式 |
@@ -226,6 +227,10 @@ commit
 - 数据块按内容哈希寻址，相同内容只保存一次。
 - blob 记录文件元数据和块列表，tree 记录目录结构。
 - 未变化的目录复用原 tree，diff、merge 和 status 只下钻变化的子树。
+- `.mit/index.json` 另存 size、mtime、ctime、mode 和 inode 作为工作树缓存；
+  这些字段不进入 blob/tree/commit，不会改变版本 ID。
+- 一次 `mit add` 产生的新块会写入一个临时 pack，变化文件可并行处理；
+  pack 完成后再统一同步并原子发布，避免每个块单独 `fsync`。
 - 每个快照都是完整视图，恢复时直接拼装数据块，不依赖长 delta 链。
 
 新仓库使用 BLAKE3；缺少哈希配置的旧仓库继续使用 SHA-256，无需迁移。
@@ -237,7 +242,8 @@ Git LFS 的 `oid` 按规范始终使用完整文件 SHA-256。
 - checkout/reset 先生成目标树，再原子切换；中断后会自动恢复。
 - `fsck` 校验对象哈希、长度、解压结果、路径和引用闭包。
 - `gc` 只删除未被快照和暂存区引用的对象，建议先运行 `--dry-run`。
-- `repack` 将 loose 对象合并为 pack，减少 inode 和文件打开开销。
+- `add` 将本次新增对象批量写入 pack；`repack` 可继续合并历史 pack 和 loose
+  对象，减少 inode、pack 数量和文件打开开销。
 
 ## 测试结果
 

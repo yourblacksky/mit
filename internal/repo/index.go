@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -39,10 +41,11 @@ type Status struct {
 }
 
 type indexFile struct {
-	Version     int    `json:"version"`
-	LogicalSize int64  `json:"logical_size"`
-	Tree        string `json:"tree,omitempty"`
-	Files       []File `json:"files"`
+	Version     int                  `json:"version"`
+	LogicalSize int64                `json:"logical_size"`
+	Tree        string               `json:"tree,omitempty"`
+	Files       []File               `json:"files"`
+	Stats       map[string]indexStat `json:"stat,omitempty"`
 }
 
 // Add updates the index using Git-like pathspecs. "." stages the entire tree.
@@ -66,6 +69,10 @@ func (r *Repository) Add(ctx context.Context, pathspecs []string) (AddResult, er
 		return result, err
 	}
 	oldFiles := fileMap(index.Files)
+	oldStats := index.Stats
+	if oldStats == nil {
+		oldStats = make(map[string]indexStat)
+	}
 
 	all := false
 	for _, spec := range pathspecs {
@@ -75,14 +82,20 @@ func (r *Repository) Add(ctx context.Context, pathspecs []string) (AddResult, er
 		}
 	}
 	if all {
-		index.Files = nil
 		pathspecs = []string{r.Root}
 	}
 
 	files := make(map[string]File, len(index.Files))
-	for _, file := range index.Files {
-		files[file.Path] = file
+	stats := make(map[string]indexStat, len(index.Stats))
+	if !all {
+		for _, file := range index.Files {
+			files[file.Path] = file
+		}
+		for path, stat := range index.Stats {
+			stats[path] = stat
+		}
 	}
+	jobs := make(map[string]addJob)
 	for _, spec := range pathspecs {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -92,6 +105,8 @@ func (r *Repository) Add(ctx context.Context, pathspecs []string) (AddResult, er
 			return result, err
 		}
 		removeIndexScope(files, rel)
+		removeStatScope(stats, rel)
+		removeJobScope(jobs, rel)
 		info, err := os.Lstat(abs)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // A missing tracked path stages its deletion.
@@ -105,13 +120,7 @@ func (r *Repository) Add(ctx context.Context, pathspecs []string) (AddResult, er
 					continue
 				}
 			}
-			file, chunks, stored, err := r.ingestPath(abs, rel, info)
-			if err != nil {
-				return result, err
-			}
-			files[file.Path] = file
-			result.NewChunks += chunks
-			result.NewStoredBytes += stored
+			stageAddCandidate(files, stats, jobs, oldFiles, oldStats, abs, rel, info)
 			continue
 		}
 		err = filepath.WalkDir(abs, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -141,19 +150,23 @@ func (r *Repository) Add(ctx context.Context, pathspecs []string) (AddResult, er
 					return nil
 				}
 			}
-			file, chunks, stored, err := r.ingestPath(path, childRel, info)
-			if err != nil {
-				return err
-			}
-			files[file.Path] = file
-			result.NewChunks += chunks
-			result.NewStoredBytes += stored
+			stageAddCandidate(files, stats, jobs, oldFiles, oldStats, path, childRel, info)
 			return nil
 		})
 		if err != nil {
 			return result, err
 		}
 	}
+	jobResults, chunks, stored, err := r.ingestAddJobs(ctx, jobs)
+	if err != nil {
+		return result, err
+	}
+	for _, item := range jobResults {
+		files[item.file.Path] = item.file
+		stats[item.file.Path] = item.stat
+	}
+	result.NewChunks += chunks
+	result.NewStoredBytes += stored
 
 	index.Files = index.Files[:0]
 	index.LogicalSize = 0
@@ -161,6 +174,7 @@ func (r *Repository) Add(ctx context.Context, pathspecs []string) (AddResult, er
 		index.Files = append(index.Files, file)
 		index.LogicalSize += file.Size
 	}
+	index.Stats = stats
 	sort.Slice(index.Files, func(i, j int) bool { return index.Files[i].Path < index.Files[j].Path })
 	changed := changedFiles(oldFiles, files)
 	if index.Tree != "" && r.hasTree(index.Tree) {
@@ -176,6 +190,122 @@ func (r *Repository) Add(ctx context.Context, pathspecs []string) (AddResult, er
 	}
 	result.Files = len(index.Files)
 	return result, nil
+}
+
+type addJob struct {
+	path string
+	rel  string
+	info fs.FileInfo
+	stat indexStat
+}
+
+type addJobResult struct {
+	file   File
+	stat   indexStat
+	chunks int
+	stored int64
+	err    error
+}
+
+func stageAddCandidate(files map[string]File, stats map[string]indexStat, jobs map[string]addJob, oldFiles map[string]File, oldStats map[string]indexStat, path, rel string, info fs.FileInfo) {
+	current := statFromFileInfo(info)
+	if previous, tracked := oldFiles[rel]; tracked {
+		if cached, ok := oldStats[rel]; ok && cached.matches(current) {
+			files[rel] = previous
+			stats[rel] = current
+			return
+		}
+	}
+	jobs[rel] = addJob{path: path, rel: rel, info: info, stat: current}
+}
+
+func (r *Repository) ingestAddJobs(ctx context.Context, jobs map[string]addJob) ([]addJobResult, int, int64, error) {
+	if len(jobs) == 0 {
+		return nil, 0, 0, nil
+	}
+	batch, err := newObjectBatch(r)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			batch.abort()
+		}
+	}()
+
+	jobList := make([]addJob, 0, len(jobs))
+	for _, job := range jobs {
+		jobList = append(jobList, job)
+	}
+	sort.Slice(jobList, func(i, j int) bool { return jobList[i].rel < jobList[j].rel })
+	workerCount := runtime.GOMAXPROCS(0)
+	if workerCount > len(jobList) {
+		workerCount = len(jobList)
+	}
+	work := make(chan addJob, len(jobList))
+	results := make(chan addJobResult, len(jobList))
+	for _, job := range jobList {
+		work <- job
+	}
+	close(work)
+
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var workers sync.WaitGroup
+	workers.Add(workerCount)
+	for i := 0; i < workerCount; i++ {
+		go func() {
+			defer workers.Done()
+			for job := range work {
+				if err := workerCtx.Err(); err != nil {
+					results <- addJobResult{err: err}
+					continue
+				}
+				file, chunks, stored, err := r.ingestPathWithPutter(job.path, job.rel, job.info, batch.putObject)
+				if err == nil {
+					after, statErr := os.Lstat(job.path)
+					if statErr != nil {
+						err = statErr
+					} else if current := statFromFileInfo(after); !job.stat.matches(current) {
+						err = fmt.Errorf("file changed while adding: %s", job.rel)
+					}
+				}
+				if err != nil {
+					cancel()
+					results <- addJobResult{err: err}
+					continue
+				}
+				results <- addJobResult{file: file, stat: job.stat, chunks: chunks, stored: stored}
+			}
+		}()
+	}
+	workers.Wait()
+	close(results)
+
+	collected := make([]addJobResult, 0, len(jobList))
+	var newChunks int
+	var storedBytes int64
+	for item := range results {
+		if item.err != nil {
+			if err == nil {
+				err = item.err
+			}
+			continue
+		}
+		collected = append(collected, item)
+		newChunks += item.chunks
+		storedBytes += item.stored
+	}
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if err := batch.finalize(); err != nil {
+		return nil, 0, 0, err
+	}
+	succeeded = true
+	sort.Slice(collected, func(i, j int) bool { return collected[i].file.Path < collected[j].file.Path })
+	return collected, newChunks, storedBytes, nil
 }
 
 func changedFiles(oldFiles, newFiles map[string]File) map[string]*File {
@@ -384,6 +514,9 @@ func (r *Repository) WorktreeStatus(ctx context.Context) (Status, error) {
 			result.Unstaged = append(result.Unstaged, Change{Code: "M", Path: rel})
 			return nil
 		}
+		if cached, ok := index.Stats[rel]; ok && cached.matches(statFromFileInfo(info)) {
+			return nil
+		}
 		sum, err := r.hashFile(path)
 		if err != nil {
 			return err
@@ -407,13 +540,17 @@ func (r *Repository) WorktreeStatus(ctx context.Context) (Status, error) {
 }
 
 func (r *Repository) ingestPath(path, rel string, info fs.FileInfo) (File, int, int64, error) {
+	return r.ingestPathWithPutter(path, rel, info, r.putObject)
+}
+
+func (r *Repository) ingestPathWithPutter(path, rel string, info fs.FileInfo, put objectPutter) (File, int, int64, error) {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return File{}, 0, 0, fmt.Errorf("symbolic links are not supported yet: %s", path)
 	}
 	if !info.Mode().IsRegular() {
 		return File{}, 0, 0, fmt.Errorf("special files are not supported: %s", path)
 	}
-	return r.ingestFile(path, rel, info)
+	return r.ingestFileWithPutter(path, rel, info, put)
 }
 
 func (r *Repository) resolvePathspec(spec string) (string, string, error) {
@@ -443,6 +580,32 @@ func removeIndexScope(files map[string]File, rel string) {
 	for path := range files {
 		if path == rel || strings.HasPrefix(path, prefix) {
 			delete(files, path)
+		}
+	}
+}
+
+func removeStatScope(stats map[string]indexStat, rel string) {
+	if rel == "." {
+		clear(stats)
+		return
+	}
+	prefix := strings.TrimSuffix(filepath.ToSlash(rel), "/") + "/"
+	for path := range stats {
+		if path == rel || strings.HasPrefix(path, prefix) {
+			delete(stats, path)
+		}
+	}
+}
+
+func removeJobScope(jobs map[string]addJob, rel string) {
+	if rel == "." {
+		clear(jobs)
+		return
+	}
+	prefix := strings.TrimSuffix(filepath.ToSlash(rel), "/") + "/"
+	for path := range jobs {
+		if path == rel || strings.HasPrefix(path, prefix) {
+			delete(jobs, path)
 		}
 	}
 }

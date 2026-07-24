@@ -15,6 +15,12 @@ import (
 )
 
 func (r *Repository) ingestFile(path, rel string, info fs.FileInfo) (File, int, int64, error) {
+	return r.ingestFileWithPutter(path, rel, info, r.putObject)
+}
+
+type objectPutter func(data []byte, compress bool) (id string, created bool, stored int64, err error)
+
+func (r *Repository) ingestFileWithPutter(path, rel string, info fs.FileInfo, put objectPutter) (File, int, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return File{}, 0, 0, err
@@ -38,7 +44,7 @@ func (r *Repository) ingestFile(path, rel string, info fs.FileInfo) (File, int, 
 			return File{}, 0, 0, fmt.Errorf("chunk %s: %w", rel, err)
 		}
 		_, _ = fileHash.Write(chunk)
-		id, created, objectBytes, err := r.putObject(chunk, compress)
+		id, created, objectBytes, err := put(chunk, compress)
 		if err != nil {
 			return File{}, 0, 0, fmt.Errorf("store %s: %w", rel, err)
 		}
